@@ -28,7 +28,7 @@ function explain(e) {
   if (e instanceof AIError) return e;
   if (e instanceof Anthropic.AuthenticationError) return new AIError('APIキーが正しくないようです。設定を確認してください。');
   if (e instanceof Anthropic.PermissionDeniedError) return new AIError('このAPIキーでは使えないようです。設定を確認してください。');
-  if (e instanceof Anthropic.RateLimitError) return new AIError('AIが混み合っています。少し待ってからお試しください。');
+  if (e instanceof Anthropic.RateLimitError) return new AIError('AIの利用制限に達したか、混み合っています。しばらく待っても直らなければ、Claude Console の利用上限を確認してください。');
   if (e instanceof Anthropic.APIConnectionError) return new AIError('AIに接続できませんでした。通信状況を確認してください。');
   if (e instanceof Anthropic.APIError) {
     if (/credit balance/i.test(e.message)) return new AIError('API の残高が足りません。Claude Console で追加してください。');
@@ -37,31 +37,65 @@ function explain(e) {
   return new AIError('AIの応答をうまく読み取れませんでした。');
 }
 
-async function ask(task, data, schema, effort) {
-  const apiKey = await db.getKV('apiKey');
-  if (!apiKey) throw new AIError('APIキーが未設定です。');
-  const model = (await db.getKV('model')) || DEFAULT_MODEL;
+const LIMIT = 150000; // これ以上は待たない
+const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+// 一時的な不調だけやり直す。鍵や残高など、待っても直らないものは除く
+const retryable = (e) => !(e instanceof AIError) && !(e.status >= 400 && e.status < 500);
+
+// 通信が黙って止まっても必ず終わるように、全体に時間制限を付ける
+async function ask(task, data, schema, effort, signal) {
+  const ctl = new AbortController();
+  let timer;
+  let cancel;
+  const stop = new Promise((_, ng) => {
+    timer = setTimeout(() => ng(new AIError('AIの返事が時間内に届きませんでした。通信状況を確認して、もう一度お試しください。')), LIMIT);
+    cancel = () => ng(new AIError('中断しました。'));
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener('abort', cancel);
+  });
+  const work = async () => {
+    try { return await askOnce(task, data, schema, effort, ctl.signal); } catch (e) {
+      if (ctl.signal.aborted || !retryable(e)) throw e;
+      console.warn(e);
+      await sleep(1500);
+      if (ctl.signal.aborted) throw e;
+      return askOnce(task, data, schema, effort, ctl.signal);
+    }
+  };
   try {
-    // 鍵は利用者自身のもので、この端末の中だけに保存している
-    const client = new Anthropic({ apiKey, dangerouslyAllowBrowser: true });
-    const res = await client.messages.create({
-      model,
-      max_tokens: 16000,
-      system: `${RULES}\n\n${task}`,
-      messages: [{ role: 'user', content: `<data>\n${JSON.stringify(data)}\n</data>` }],
-      output_config: { effort, format: { type: 'json_schema', schema } },
-    });
-    const u = (await db.getKV('usage')) || { usd: 0, calls: 0 };
-    const p = MODELS[model] || MODELS[DEFAULT_MODEL];
-    u.usd += (res.usage.input_tokens * p.in + res.usage.output_tokens * p.out) / 1e6;
-    u.calls += 1;
-    await db.setKV('usage', u);
-    if (res.stop_reason !== 'end_turn') throw new AIError('AIが回答を最後まで作れませんでした。');
-    return JSON.parse(res.content.filter((b) => b.type === 'text').at(-1).text);
+    return await Promise.race([work(), stop]);
   } catch (e) {
     console.warn(e);
     throw explain(e);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
+    ctl.abort();
   }
+}
+
+async function askOnce(task, data, schema, effort, signal) {
+  const apiKey = await db.getKV('apiKey');
+  if (!apiKey) throw new AIError('APIキーが未設定です。');
+  const model = (await db.getKV('model')) || DEFAULT_MODEL;
+  // 鍵は利用者自身のもので、この端末の中だけに保存している
+  // SDK任せの再試行は、サーバーが指定した長い待ち時間を黙って待つので使わない
+  const client = new Anthropic({ apiKey, dangerouslyAllowBrowser: true, maxRetries: 0 });
+  // 少しずつ受け取り、返事を待つ間に接続を切られにくくする
+  const res = await client.messages.stream({
+    model,
+    max_tokens: 16000,
+    system: `${RULES}\n\n${task}`,
+    messages: [{ role: 'user', content: `<data>\n${JSON.stringify(data)}\n</data>` }],
+    output_config: { effort, format: { type: 'json_schema', schema } },
+  }, { signal }).finalMessage();
+  const u = (await db.getKV('usage')) || { usd: 0, calls: 0 };
+  const p = MODELS[model] || MODELS[DEFAULT_MODEL];
+  u.usd += (res.usage.input_tokens * p.in + res.usage.output_tokens * p.out) / 1e6;
+  u.calls += 1;
+  await db.setKV('usage', u);
+  if (res.stop_reason !== 'end_turn') throw new AIError('AIが回答を最後まで作れませんでした。');
+  return JSON.parse(res.content.filter((b) => b.type === 'text').at(-1).text);
 }
 
 export const testKey = () => ask('ok に true を入れて返す。', {}, obj({ ok: bool }), 'low');
@@ -83,7 +117,7 @@ export async function enrich(items, subs) {
   return r.items;
 }
 
-export async function makeQuiz(data) {
+export async function makeQuiz(data, signal) {
   const r = await ask(
     `知識を広げるのが好きな人のために、一問一答を作る。勉強ではなく、気が向いたときに楽しむもの。
 plan の各要素につき1問を、同じ順で作る。
@@ -107,7 +141,7 @@ plan の各要素につき1問を、同じ順で作る。
         cat: str, q: str, a: str, explain: str, term: str,
       })),
     }),
-    'medium',
+    'medium', signal,
   );
   const qs = r.questions.filter((x) => x.q && x.a);
   if (!qs.length) throw new AIError('問題を作れませんでした。もう一度お試しください。');
@@ -118,7 +152,7 @@ plan の各要素につき1問を、同じ順で作る。
 答えや解説に誤りがある、答えが複数ありえる、問題文に答えが含まれている、確信が持てない、のいずれかなら ok を false にする。n は入力の番号。`,
     { questions: qs.map(({ q, a, explain }, n) => ({ n, q, a, explain })) },
     obj({ results: arr(obj({ n: int, ok: bool })) }),
-    'medium',
+    'medium', signal,
   );
   const ok = new Set(v.results.filter((x) => x.ok).map((x) => x.n));
   return qs.map((x, n) => ({ ...x, planIndex: r.questions.indexOf(x), ok: ok.has(n) })).filter((x) => x.ok);

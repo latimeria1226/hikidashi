@@ -25,7 +25,7 @@ let hasKey = false;
 let view = 'write';
 let openCat = null;
 
-const VERSION = 3; // sw.js の番号と揃える
+const VERSION = 4; // sw.js の番号と揃える
 const NONE = '未分類';
 const catOf = (i) => i.cat || NONE;
 const titleOf = (i) => i.title || i.term;
@@ -256,10 +256,12 @@ const knownTerms = () => shuffle(items).slice(0, 500).map(titleOf);
 let current = null;
 let revealed = false;
 let loading = null;
+let loadCtl = null;
 let quizError = '';
 
+const canRecall = (i) => i.note.length >= 8 && !i.note.includes(i.term) && i.term.length <= 20;
 function localRecall() {
-  const pool = items.filter((i) => i.note.length >= 8 && !i.note.includes(i.term) && i.term.length <= 20 && i.id !== current?.itemId);
+  const pool = items.filter((i) => canRecall(i) && i.id !== current?.itemId);
   const [i] = pickRecall(pool, 1);
   return i && {
     id: crypto.randomUUID(), kind: 'recall', cat: i.cat, q: `これは何のこと？\n「${i.note}」`, a: i.term, explain: i.gloss, itemId: i.id, local: true,
@@ -269,9 +271,11 @@ function localRecall() {
 function loadQuiz() {
   if (loading || !hasKey) return loading;
   quizError = '';
+  const ctl = loadCtl = new AbortController();
   loading = (async () => {
     try {
-      const plan = buildPlan(items);
+      // 手元に問題がないときは、早く出せるように少なめに頼む
+      const plan = buildPlan(items).slice(0, quiz.some((q) => q.state === 'wait') ? 10 : 5);
       const rated = (r) => quiz.filter((q) => q.rate === r).slice(-15).map((q) => q.q);
       const out = await ai.makeQuiz({
         request: (await db.getKV('wish')) || '',
@@ -280,7 +284,7 @@ function loadQuiz() {
         asked: quiz.slice(-200).map((q) => q.a),
         liked: rated('good'),
         disliked: rated('bad'),
-      });
+      }, ctl.signal);
       const seen = new Set(quiz.map((q) => q.a));
       const fresh = out
         .map(({ ok, planIndex, ...x }, n) => ({
@@ -290,11 +294,23 @@ function loadQuiz() {
       if (!fresh.length) throw new Error('良い問題が残りませんでした。もう一度お試しください。');
       quiz.push(...fresh);
       await db.putAll('quiz', fresh);
-    } catch (e) { quizError = e.message; }
+    } catch (e) {
+      console.warn(e);
+      quizError = ctl.signal.aborted ? '' : e?.message || '問題を用意できませんでした。もう一度お試しください。';
+    }
     loading = null;
     if (!current) nextQuiz();
+    else if (ctl.signal.aborted) loadQuiz();
   })();
   return loading;
+}
+
+// iPhoneは画面を離れると通信を止めるので、戻ってもしばらく届かなければ頼み直す
+let hiddenAt = 0;
+function resumeQuiz() {
+  const ctl = loadCtl;
+  if (!loading || !hiddenAt || Date.now() - hiddenAt < 15000) return;
+  setTimeout(() => { if (loading && loadCtl === ctl && !document.hidden) ctl.abort(); }, 5000);
 }
 
 function nextQuiz() {
@@ -338,12 +354,16 @@ function renderQuiz() {
     const msg = loading ? 'AIが面白そうな問題を探しています。少しだけお待ちください。'
       : quizError || (hasKey ? '今は出せる問題がありません。' : '見本はここまでです。設定でAPIキーを入れると、新しい問題が出続けます。');
     box.replaceChildren(h('div', { className: 'q' }, h('p', { className: 'ask' }, msg),
+      loading && h('div', { className: 'foot' },
+        items.some(canRecall) && btn('待つ間、メモから1問', 'primary', () => { current = localRecall() || null; revealed = false; renderQuiz(); }),
+        btn('やり直す', 'ghost', () => loadCtl.abort())),
       !loading && h('div', { className: 'foot' }, hasKey ? btn('もう一度探す', 'primary', () => { quizError = ''; nextQuiz(); }) : btn('設定を開く', 'primary', openSettings))));
     return;
   }
   const name = { new: '新しい知識', recall: '前に書いたメモから', link: 'メモとメモのつながり' }[q.kind];
   const foot = h('div', { className: 'foot' });
   const card = h('div', { className: 'q' },
+    q.local && quizError && h('p', { className: 'small' }, `新しい問題を用意できませんでした。${quizError}`),
     h('p', { className: 'kind' }, [q.cat, name, q.sample && '見本'].filter(Boolean).join('・')),
     h('p', { className: 'ask note' }, q.q));
   if (!revealed) {
@@ -505,7 +525,11 @@ $('sheet').addEventListener('click', (e) => { if (e.target === $('sheet')) $('sh
 $('sheet').addEventListener('close', () => { if (view === 'quiz' && !current) nextQuiz(); else render(); });
 document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click', () => show(b.dataset.v)));
 addEventListener('online', enrichAll);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) enrichAll(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { hiddenAt = Date.now(); return; }
+  resumeQuiz();
+  enrichAll();
+});
 
 await load();
 show('write');
