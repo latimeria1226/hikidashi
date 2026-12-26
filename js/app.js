@@ -1,0 +1,498 @@
+import * as db from './db.js';
+import * as ai from './ai.js';
+import { parseMemo } from './parse.js';
+import { buildPlan, pickRecall, shuffle } from './plan.js';
+import { SHELVES, shelfOf } from './shelf.js';
+import { STARTER } from './starter.js';
+
+const $ = (id) => document.getElementById(id);
+// 文字は必ずテキストとして入れる（メモやAIの文をHTMLとして解釈させない）
+function h(tag, props = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k in e) e[k] = v;
+    else e.setAttribute(k, v);
+  }
+  e.append(...kids.flat().filter((x) => x != null && x !== false && x !== ''));
+  return e;
+}
+const btn = (label, cls, onclick, extra = {}) => h('button', { type: 'button', className: cls, onclick, ...extra }, label);
+
+let items = [];
+let quiz = [];
+let hasKey = false;
+let view = 'write';
+let openCat = null;
+
+const NONE = '未分類';
+const catOf = (i) => i.cat || NONE;
+const titleOf = (i) => i.title || i.term;
+const byNew = (a, b) => b.created - a.created || b.seq - a.seq;
+
+let toastTimer;
+function toast(msg) {
+  $('toast').textContent = msg;
+  $('toast').classList.add('on');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $('toast').classList.remove('on'), 2600);
+}
+function status(msg) {
+  $('status').textContent = msg || '';
+  $('status').hidden = !msg;
+}
+
+/* ---- データ ---- */
+let seq = 0;
+const newItem = (x) => ({
+  id: crypto.randomUUID(), term: '', note: '', heading: '', title: '', cat: '', sub: '', gloss: '', check: '', unsure: false,
+  more: '', source: 'me', ai: 'todo', created: Date.now(), seq: seq++, ...x,
+});
+
+async function saveItem(item) {
+  const at = items.findIndex((i) => i.id === item.id);
+  if (at < 0) items.push(item);
+  else items[at] = item;
+  await db.put('items', item);
+}
+
+async function addMemo(text) {
+  const have = new Set(items.map((i) => `${i.heading}\n${i.term}`));
+  const parsed = parseMemo(text);
+  const fresh = parsed.filter((p) => !p.cat || !have.has(`${p.cat}\n${p.term}`)).map((p) => newItem({ ...p, heading: p.cat, cat: shelfOf(p.cat) }));
+  items.push(...fresh);
+  await db.putAll('items', fresh);
+  navigator.storage?.persist?.().catch(() => {});
+  render();
+  enrichAll();
+  return { added: fresh.length, skipped: parsed.length - fresh.length };
+}
+
+/* ---- AIによる整理（アプリを開いている間に順番に進める） ---- */
+let enriching = false;
+async function enrichAll() {
+  if (enriching || !hasKey || !navigator.onLine) return;
+  enriching = true;
+  try {
+    for (;;) {
+      const todo = items.filter((i) => i.ai === 'todo').sort((a, b) => a.created - b.created || a.seq - b.seq);
+      if (!todo.length) break;
+      status(`AIが整理しています（あと${todo.length}件）`);
+      const batch = todo.slice(0, 20);
+      const subs = [...new Set(items.filter((i) => i.sub).map((i) => `${i.cat}：${i.sub}`))];
+      const out = await ai.enrich(batch.map((i, n) => ({ n, term: i.term, note: i.note, heading: i.heading || i.cat })), subs);
+      const got = new Map(out.map((o) => [o.n, o]));
+      for (const [n, sent] of batch.entries()) {
+        const now = items.find((i) => i.id === sent.id);
+        // 待っている間に消されたり書き直されたりしたものには反映しない
+        if (!now || now !== sent) continue;
+        const o = got.get(n);
+        const tries = (now.tries || 0) + 1;
+        if (o) await saveItem({ ...now, title: o.title, cat: now.catFixed ? now.cat : o.cat, sub: o.sub, gloss: o.gloss, check: o.check, unsure: o.unsure, ai: 'done' });
+        else await saveItem({ ...now, tries, ai: tries >= 3 ? 'skip' : 'todo' });
+      }
+      render();
+    }
+    status('');
+  } catch (e) {
+    status(`${e.message} メモは保存されています。`);
+  } finally {
+    enriching = false;
+  }
+}
+
+/* ---- 書く・図鑑 ---- */
+function row(i, showCat = true) {
+  return h('button', { type: 'button', className: 'row', onclick: () => openItem(i.id) },
+    showCat && h('span', { className: 'meta' }, catOf(i)),
+    h('b', {}, titleOf(i)),
+    !i.gloss && i.note && h('span', { className: 'note' }, i.note),
+    i.gloss && h('span', { className: 'ai' }, h('span', { className: 'tag' }, i.unsure ? 'AI・自信なし' : 'AI'), i.gloss));
+}
+
+function renderWrite() {
+  const list = [...items].sort(byNew).slice(0, 30);
+  $('recent').replaceChildren(...(list.length ? list.map((i) => row(i))
+    : [h('p', { className: 'empty' }, 'まだありません。今あるメモは、右上の設定からまとめて取り込めます。')]));
+}
+
+function hue(s) {
+  let n = 7;
+  for (const c of s) n = (n * 31 + c.codePointAt(0)) % 360;
+  return n;
+}
+
+// 小分類ごとに見出しを付けて並べる。1件だけのものは「そのほか」へ
+function bySub(list) {
+  const m = new Map();
+  for (const i of list) m.set(i.sub, [...(m.get(i.sub) || []), i]);
+  const main = [...m].filter(([s, l]) => s && l.length > 1).sort((a, b) => b[1].length - a[1].length);
+  if (!main.length) return list.map((i) => row(i, false));
+  const rest = list.filter((i) => !main.some(([s]) => s === i.sub));
+  return [...main, ...(rest.length ? [['そのほか', rest]] : [])]
+    .flatMap(([s, l]) => [h('h3', {}, s), ...l.map((i) => row(i, false))]);
+}
+
+function renderBook() {
+  const word = $('search').value.trim().toLowerCase();
+  const box = $('book');
+  if (word) {
+    const hit = items.filter((i) => [i.title, i.term, i.note, i.gloss, i.more, i.sub, catOf(i)].join('\n').toLowerCase().includes(word)).sort(byNew);
+    box.replaceChildren(h('p', { className: 'small' }, `${hit.length}件`), ...hit.slice(0, 100).map((i) => row(i)));
+    return;
+  }
+  const groups = Map.groupBy ? Map.groupBy(items, catOf) : items.reduce((m, i) => m.set(catOf(i), [...(m.get(catOf(i)) || []), i]), new Map());
+  if (openCat && groups.has(openCat)) {
+    const list = groups.get(openCat).sort((a, b) => a.created - b.created || a.seq - b.seq);
+    box.replaceChildren(
+      h('div', { className: 'bar' }, h('h2', {}, `${openCat}　${list.length}件`), btn('一覧へ戻る', 'text', () => { openCat = null; renderBook(); scrollTo(0, 0); })),
+      ...bySub(list));
+    return;
+  }
+  openCat = null;
+  if (!items.length) {
+    box.replaceChildren(h('p', { className: 'empty' }, 'メモを書くと、分野ごとの引き出しがここに並びます。'));
+    return;
+  }
+  const cats = [...groups].sort((a, b) => (a[0] === NONE) - (b[0] === NONE) || b[1].length - a[1].length);
+  box.replaceChildren(h('div', { className: 'chest' }, cats.map(([c, l]) => {
+    const b = btn('', 'drawer', () => { openCat = c; renderBook(); scrollTo(0, 0); });
+    b.style.setProperty('--h', hue(c));
+    b.append(h('b', {}, c.replaceAll('/', '/\u200b')), h('i'), h('span', {}, `${l.length}件`));
+    return b;
+  })));
+}
+
+/* ---- 1件の詳細 ---- */
+function sheet(...kids) {
+  $('sheet-body').replaceChildren(h('div', { className: 'bar' }, h('h2', {}, kids.shift()), btn('閉じる', 'text', () => $('sheet').close())), ...kids);
+  if (!$('sheet').open) $('sheet').showModal();
+  $('sheet').scrollTop = 0;
+}
+
+function openItem(id) {
+  const i = items.find((x) => x.id === id);
+  if (!i) return;
+  saveItem({ ...i, seenAt: Date.now() });
+  const related = h('div');
+  const digBtn = btn(i.more ? 'もう一度聞く' : 'もっと知る', 'quiet', async () => {
+    if (!needKey()) return;
+    digBtn.disabled = true;
+    digBtn.textContent = '調べています…';
+    try {
+      const r = await ai.dig({ term: i.term, note: i.note, cat: i.cat, gloss: i.gloss }, knownTerms());
+      const now = items.find((x) => x.id === id);
+      if (now) await saveItem({ ...now, more: r.more });
+      more.replaceChildren(aiBox('もっと知る', r.more));
+      related.replaceChildren(h('h2', {}, '次に気になりそうなこと'), ...r.related.map((x) => {
+        const add = btn('図鑑に入れる', 'quiet', async () => {
+          add.disabled = true;
+          add.textContent = '入れました';
+          await saveItem(newItem({ term: x.term, gloss: x.gloss, cat: x.cat, source: 'ai', ai: 'done' }));
+          render();
+        });
+        return h('div', { className: 'box' }, h('b', {}, x.term), h('p', {}, x.gloss), h('div', { className: 'acts' }, add));
+      }));
+    } catch (e) { toast(e.message); }
+    digBtn.disabled = false;
+    digBtn.textContent = 'もう一度聞く';
+  });
+  const more = h('div', {}, i.more && aiBox('もっと知る', i.more));
+  const mine = i.title && i.title !== i.term ? [i.term, i.note].filter(Boolean).join('\n') : i.note;
+  sheet(titleOf(i),
+    h('p', { className: 'small' }, [catOf(i), i.sub].filter(Boolean).join('・'), i.source === 'ai' ? '・AIが教えてくれた知識' : ''),
+    i.gloss && aiBox(i.unsure ? '自信なし。確かめてください' : '説明', i.gloss),
+    mine && h('div', { className: 'box' }, h('span', { className: 'meta' }, '自分が書いたメモ'), h('p', {}, mine)),
+    i.check && h('div', { className: 'box warn' }, h('span', { className: 'tag' }, 'AI'), '確かめてみては', h('p', {}, i.check),
+      h('div', { className: 'acts' }, btn('この指摘を消す', 'quiet', async () => {
+        await saveItem({ ...items.find((x) => x.id === id), check: '' });
+        openItem(id);
+      }))),
+    more, related,
+    h('div', { className: 'acts' }, digBtn, btn('編集', 'quiet', () => editItem(id))));
+}
+const aiBox = (label, text) => h('div', { className: 'box' }, h('span', { className: 'tag' }, 'AI'), label, h('p', {}, text));
+
+function editItem(id) {
+  const i = items.find((x) => x.id === id);
+  const term = h('input', { value: i.term });
+  const note = h('textarea', { rows: 4, value: i.note });
+  const cat = h('input', { value: i.cat });
+  cat.setAttribute('list', 'cats');
+  let sure = false;
+  const rm = btn('削除', 'text', async () => {
+    if (!sure) { sure = true; rm.textContent = '本当に削除する'; return; }
+    items = items.filter((x) => x.id !== id);
+    await db.del('items', id);
+    $('sheet').close();
+    render();
+    toast('削除しました');
+  });
+  sheet('編集',
+    h('label', {}, '言葉', term), h('label', {}, '自分の説明', note), h('label', {}, '分野', cat),
+    h('datalist', { id: 'cats' }, [...new Set([...SHELVES, ...items.map((x) => x.cat).filter(Boolean)])].map((c) => h('option', { value: c }))),
+    btn('保存', 'primary', async () => {
+      const t = term.value.trim();
+      if (!t) return toast('言葉を入れてください');
+      const now = items.find((x) => x.id === id);
+      const changed = t !== now.term || note.value.trim() !== now.note;
+      const newCat = cat.value.trim();
+      const next = { ...now, catFixed: newCat ? now.catFixed || newCat !== now.cat : false, term: t, note: note.value.trim(), cat: newCat };
+      // 内容が変わったら、AIの解説は作り直す
+      if (changed || !next.cat) Object.assign(next, { ai: 'todo', tries: 0 }, changed && { title: '', gloss: '', check: '', more: '', unsure: false });
+      await saveItem(next);
+      render();
+      openItem(id);
+      enrichAll();
+    }),
+    h('div', { className: 'acts' }, rm));
+}
+
+/* ---- クイズ ---- */
+const knownTerms = () => shuffle(items).slice(0, 500).map(titleOf);
+let current = null;
+let revealed = false;
+let loading = null;
+let quizError = '';
+
+function localRecall() {
+  const pool = items.filter((i) => i.note.length >= 8 && !i.note.includes(i.term) && i.term.length <= 20 && i.id !== current?.itemId);
+  const [i] = pickRecall(pool, 1);
+  return i && {
+    id: crypto.randomUUID(), kind: 'recall', cat: i.cat, q: `これは何のこと？\n「${i.note}」`, a: i.term, explain: i.gloss, itemId: i.id, local: true,
+  };
+}
+
+function loadQuiz() {
+  if (loading || !hasKey) return loading;
+  quizError = '';
+  loading = (async () => {
+    try {
+      const plan = buildPlan(items);
+      const rated = (r) => quiz.filter((q) => q.rate === r).slice(-15).map((q) => q.q);
+      const out = await ai.makeQuiz({
+        request: (await db.getKV('wish')) || '',
+        plan: plan.map(({ id, ...p }) => p),
+        knownTerms: knownTerms(),
+        asked: quiz.slice(-200).map((q) => q.a),
+        liked: rated('good'),
+        disliked: rated('bad'),
+      });
+      const seen = new Set(quiz.map((q) => q.a));
+      const fresh = out
+        .map(({ ok, planIndex, ...x }, n) => ({
+          ...x, id: crypto.randomUUID(), at: Date.now() + n, state: 'wait', itemId: x.kind === 'recall' ? plan[planIndex]?.id : undefined,
+        }))
+        .filter((x) => x.kind === 'recall' || !seen.has(x.a));
+      if (!fresh.length) throw new Error('良い問題が残りませんでした。もう一度お試しください。');
+      quiz.push(...fresh);
+      await db.putAll('quiz', fresh);
+    } catch (e) { quizError = e.message; }
+    loading = null;
+    if (!current) nextQuiz();
+  })();
+  return loading;
+}
+
+function nextQuiz() {
+  revealed = false;
+  if (hasKey) {
+    const wait = quiz.filter((q) => q.state === 'wait');
+    current = wait[0] || null;
+    if (wait.length <= 3 && navigator.onLine && !quizError) loadQuiz();
+    if (!current && (quizError || !navigator.onLine)) current = localRecall() || null;
+  } else {
+    // 見本とメモからの出題を交互に
+    const left = STARTER.filter((s) => !quiz.some((q) => q.q === s.q));
+    const recall = current?.kind === 'recall' ? null : localRecall();
+    current = recall || (left[0] && { ...left[0], id: crypto.randomUUID() }) || localRecall() || null;
+  }
+  renderQuiz();
+}
+
+async function finish(result) {
+  const q = current;
+  const i = items.find((x) => x.id === q.itemId);
+  if (i && q.kind === 'recall') {
+    await saveItem({ ...i, seenAt: Date.now(), forgot: result === 'forgot', knew: result === 'knew' ? (i.knew || 0) + 1 : 0 });
+  }
+  if (!q.local) {
+    const done = { ...q, state: 'done', at: Date.now() };
+    const at = quiz.findIndex((x) => x.id === q.id);
+    if (at < 0) quiz.push(done);
+    else { quiz.splice(at, 1); quiz.push(done); }
+    await db.put('quiz', done);
+  }
+  quizError = '';
+  nextQuiz();
+  scrollTo(0, 0);
+}
+
+function renderQuiz() {
+  const box = $('quiz');
+  const q = current;
+  if (!q) {
+    const msg = loading ? 'AIが面白そうな問題を探しています。少しだけお待ちください。'
+      : quizError || (hasKey ? '今は出せる問題がありません。' : '見本はここまでです。設定でAPIキーを入れると、新しい問題が出続けます。');
+    box.replaceChildren(h('div', { className: 'q' }, h('p', { className: 'ask' }, msg),
+      !loading && h('div', { className: 'foot' }, hasKey ? btn('もう一度探す', 'primary', () => { quizError = ''; nextQuiz(); }) : btn('設定を開く', 'primary', openSettings))));
+    return;
+  }
+  const name = { new: '新しい知識', recall: '前に書いたメモから', link: 'メモとメモのつながり' }[q.kind];
+  const foot = h('div', { className: 'foot' });
+  const card = h('div', { className: 'q' },
+    h('p', { className: 'kind' }, [q.cat, name, q.sample && '見本'].filter(Boolean).join('・')),
+    h('p', { className: 'ask note' }, q.q));
+  if (!revealed) {
+    foot.append(btn('答えを見る', 'primary', () => { revealed = true; renderQuiz(); }));
+  } else {
+    card.append(h('div', { className: 'ans' }, h('strong', {}, q.a), q.explain && h('p', {}, q.explain)));
+    if (q.kind === 'recall') {
+      foot.append(h('div', { className: 'pair' }, btn('忘れてた', 'ghost', () => finish('forgot')), btn('覚えてた', 'primary', () => finish('knew'))));
+    } else {
+      const rate = (r, label) => btn(label, 'ghost', () => { q.rate = q.rate === r ? '' : r; renderQuiz(); }, { ariaPressed: String(q.rate === r) });
+      const kept = items.some((i) => i.id === q.keptId);
+      foot.append(
+        h('div', { className: 'pair' }, rate('good', '面白い'), rate('bad', 'いまいち')),
+        btn(kept ? '図鑑に入れました' : '図鑑に入れる', 'ghost', async () => {
+          const it = newItem({ term: q.term || q.a, gloss: q.explain, cat: shelfOf(q.cat) || q.cat, source: 'ai', ai: 'done' });
+          q.keptId = it.id;
+          await saveItem(it);
+          render();
+        }, { disabled: kept }),
+        btn('次へ', 'primary', () => finish()));
+    }
+  }
+  card.append(foot);
+  box.replaceChildren(card);
+}
+
+/* ---- 設定 ---- */
+function needKey() {
+  if (!hasKey) toast('設定でAPIキーを入れると使えます');
+  return hasKey;
+}
+
+async function openSettings() {
+  const [key, model, wish, usage] = await Promise.all(['apiKey', 'model', 'wish', 'usage'].map(db.getKV));
+  const keyIn = h('input', { type: 'password', value: key || '', placeholder: 'sk-ant-…', autocomplete: 'off' });
+  const sel = h('select', {}, Object.entries(ai.MODELS).map(([v, m]) => h('option', { value: v }, m.label)));
+  sel.value = model || ai.DEFAULT_MODEL;
+  const wishIn = h('textarea', { rows: 3, value: wish || '', placeholder: '例：映画の話を多めに。スポーツは野球が好き。' });
+  const saveBtn = btn('保存して確認', 'primary', async () => {
+    await Promise.all([db.setKV('apiKey', keyIn.value.trim()), db.setKV('model', sel.value), db.setKV('wish', wishIn.value.trim())]);
+    hasKey = !!keyIn.value.trim();
+    if (!hasKey) { status(''); return toast('保存しました'); }
+    saveBtn.disabled = true;
+    saveBtn.textContent = '確認中…';
+    try {
+      await ai.testKey();
+      toast('AIにつながりました');
+      quizError = '';
+      current = null;
+      enrichAll();
+    } catch (e) { toast(e.message); }
+    saveBtn.disabled = false;
+    saveBtn.textContent = '保存して確認';
+  });
+
+  const paste = h('textarea', { rows: 5, placeholder: 'メモ帳の中身をそのまま貼り付け' });
+  const pick = (accept, fn) => h('input', { type: 'file', accept, onchange: async (e) => { const f = e.target.files[0]; if (f) await fn(await f.text()); e.target.value = ''; } });
+  const doImport = async (t) => {
+    const r = await addMemo(t);
+    paste.value = '';
+    toast(r.added ? `${r.added}件を取り込みました${r.skipped ? `（重複${r.skipped}件は除外）` : ''}` : '新しいメモはありませんでした');
+  };
+
+  sheet('設定',
+    h('div', { className: 'box' }, h('b', {}, 'AI'),
+      h('label', {}, 'Claude APIキー', keyIn),
+      h('p', { className: 'small' }, 'この端末の中だけに保存され、AIへの接続にだけ使います。'),
+      h('label', {}, 'モデル', sel),
+      h('label', {}, 'クイズへの要望', wishIn), saveBtn,
+      h('p', { className: 'small' }, `これまでの利用：${usage?.calls || 0}回、約${(usage?.usd || 0).toFixed(3)}ドル（概算）`)),
+    h('div', { className: 'box' }, h('b', {}, '今あるメモを取り込む'),
+      h('label', {}, '貼り付け', paste),
+      btn('取り込む', 'primary', () => (paste.value.trim() ? doImport(paste.value) : toast('メモを貼り付けてください'))),
+      h('label', {}, 'またはファイル（.md / .txt）', pick('.md,.txt,text/*', doImport))),
+    h('div', { className: 'box' }, h('b', {}, 'バックアップ'),
+      h('p', { className: 'small' }, 'メモはこの端末の中だけにあります。アプリを消すと一緒に消えるので、ときどき書き出してください。APIキーは含みません。'),
+      btn('書き出す', 'primary', exportData),
+      h('label', {}, 'バックアップから戻す', pick('.json,application/json', importData))));
+}
+
+async function exportData() {
+  const name = `hikidashi-${new Date().toLocaleDateString('sv')}.json`;
+  const file = new File([JSON.stringify({ app: 'hikidashi', v: 1, items, quiz, wish: (await db.getKV('wish')) || '' })], name, { type: 'application/json' });
+  try {
+    if (navigator.canShare?.({ files: [file] }) && matchMedia('(pointer:coarse)').matches) {
+      await navigator.share({ files: [file] });
+    } else {
+      const a = h('a', { href: URL.createObjectURL(file), download: name });
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1e4);
+    }
+  } catch (e) { if (e.name !== 'AbortError') toast('書き出せませんでした'); }
+}
+
+async function importData(text) {
+  try {
+    const d = JSON.parse(text);
+    if (d.app !== 'hikidashi' || !Array.isArray(d.items)) throw 0;
+    const good = d.items.filter((i) => i && typeof i.id === 'string' && typeof i.term === 'string').map((i) => newItem(i));
+    await db.putAll('items', good);
+    await db.putAll('quiz', (d.quiz || []).filter((q) => typeof q?.id === 'string'));
+    if (d.wish) await db.setKV('wish', d.wish);
+    await load();
+    render();
+    enrichAll();
+    toast(`${good.length}件を戻しました`);
+  } catch { toast('このファイルは読み込めませんでした'); }
+}
+
+/* ---- 起動 ---- */
+function render() {
+  if (view === 'write') renderWrite();
+  if (view === 'book') renderBook();
+  if (view === 'quiz') renderQuiz();
+}
+function show(v) {
+  if (v === view && v === 'book') { openCat = null; $('search').value = ''; }
+  view = v;
+  for (const n of ['write', 'book', 'quiz']) $(`v-${n}`).hidden = n !== v;
+  document.querySelectorAll('nav button').forEach((b) => (b.dataset.v === v ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current')));
+  $('title').textContent = { write: '書く', book: '図鑑', quiz: 'クイズ' }[v];
+  if (v === 'quiz' && !current) nextQuiz();
+  else render();
+  scrollTo(0, 0);
+}
+async function load() {
+  [items, quiz] = await Promise.all([db.all('items'), db.all('quiz')]);
+  quiz.sort((a, b) => a.at - b.at);
+  seq = Math.max(0, ...items.map((i) => (i.seq || 0) + 1));
+  hasKey = !!(await db.getKV('apiKey'));
+}
+
+const DRAFT = 'hikidashi-draft';
+$('memo').value = localStorage.getItem(DRAFT) || '';
+$('memo').addEventListener('input', () => localStorage.setItem(DRAFT, $('memo').value));
+$('write').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const text = $('memo').value;
+  if (!text.trim()) return;
+  const r = await addMemo(text);
+  $('memo').value = '';
+  localStorage.removeItem(DRAFT);
+  toast(r.added ? 'しまいました' : 'もう入っています');
+});
+$('search').addEventListener('input', renderBook);
+$('gear').addEventListener('click', openSettings);
+$('sheet').addEventListener('click', (e) => { if (e.target === $('sheet')) $('sheet').close(); });
+$('sheet').addEventListener('close', () => { if (view === 'quiz' && !current) nextQuiz(); else render(); });
+document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click', () => show(b.dataset.v)));
+addEventListener('online', enrichAll);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) enrichAll(); });
+
+await load();
+show('write');
+enrichAll();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(console.warn);

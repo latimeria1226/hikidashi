@@ -1,0 +1,70 @@
+:root{color-scheme:light dark;
+--bg:light-dark(#edf1ec,#0c1714);--card:light-dark(#fff,#16241f);--ink:light-dark(#14251f,#e6efe9);
+--sub:light-dark(#54655e,#9db0a7);--line:light-dark(#d3dcd5,#2a3b34);--deep:#0f4a3c;
+--accent:light-dark(#c8421c,#ff8a62);--btn:#c8421c;--ai:light-dark(#e3ecf7,#1a2b3d);--ai-ink:light-dark(#1f4b7d,#a9cbf0);
+--safe-t:env(safe-area-inset-top);--safe-b:env(safe-area-inset-bottom)}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 "Hiragino Sans","Hiragino Kaku Gothic ProN","Yu Gothic UI",system-ui,sans-serif;overflow-wrap:anywhere}
+button,input,textarea,select{font:inherit;color:inherit}
+button{cursor:pointer;min-height:44px;border:0;background:none;border-radius:10px;padding:8px 14px;-webkit-tap-highlight-color:transparent}
+button:disabled{opacity:.5}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+header{position:sticky;top:0;z-index:2;background:var(--deep);color:#fff;padding:calc(var(--safe-t) + 8px) 8px 8px 20px;display:flex;align-items:center;justify-content:space-between}
+h1{font-size:22px;line-height:1.3;margin:0}
+h2{font-size:17px;margin:28px 0 8px}
+h3{font-size:15px;color:var(--sub);margin:22px 0 8px}
+.icon{padding:10px;line-height:0}
+#status{margin:0;padding:8px 20px;background:var(--ai);color:var(--ai-ink);font-size:14px}
+main{max-width:680px;margin:auto;padding:20px 16px calc(var(--safe-b) + 100px)}
+nav{position:fixed;inset:auto 0 0;z-index:2;background:var(--card);border-top:1px solid var(--line);display:flex;justify-content:center;padding-bottom:var(--safe-b)}
+nav button{flex:1;max-width:200px;display:grid;justify-items:center;gap:2px;font-size:13px;line-height:1.2;color:var(--sub);border-radius:0;padding:9px 0}
+nav [aria-current]{color:var(--accent);font-weight:700}
+input,textarea,select{width:100%;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;font-size:16px}
+textarea{resize:vertical;display:block}
+::placeholder{color:var(--sub);opacity:1}
+.primary{background:var(--btn);color:#fff;font-weight:700;width:100%;margin-top:10px;min-height:50px}
+.quiet{border:1px solid var(--line);background:var(--card)}
+.text{color:var(--accent);font-weight:600}
+.row{display:block;width:100%;text-align:left;background:var(--card);border-radius:12px;padding:12px 16px;margin-bottom:8px}
+.row b{display:block;font-size:17px;line-height:1.5}
+.note{white-space:pre-line;margin:2px 0 0;display:block}
+.meta{color:var(--sub);font-size:13px;display:block}
+.ai{display:block;margin-top:6px;font-size:15px;color:var(--sub);white-space:pre-line}
+.tag{display:inline-block;font-size:13px;line-height:1.5;background:var(--ai);color:var(--ai-ink);border-radius:5px;padding:0 6px;margin-right:6px}
+.empty{color:var(--sub);padding:20px 0}
+/* 図鑑は薬箪笥のような引き出しの並び */
+.chest{display:grid;grid-template-columns:repeat(auto-fill,minmax(145px,1fr));gap:6px;background:var(--deep);padding:8px;border-radius:14px;margin-top:16px}
+.drawer{background:hsl(var(--h) 42% 88%);color:#14251f;border-radius:7px;min-height:104px;padding:12px;display:flex;flex-direction:column;justify-content:space-between;align-items:center;text-align:center}
+.drawer b{line-height:1.35;word-break:keep-all}
+.drawer i{display:block;width:38px;height:7px;border-radius:4px;background:#14251f;opacity:.75}
+.drawer span{font-size:13px}
+.bar{display:flex;align-items:center;gap:8px;margin:16px 0 10px}.bar h2{margin:0;flex:1}
+/* クイズ */
+.q{background:var(--deep);color:#fff;border-radius:18px;padding:22px 20px;min-height:52vh;display:flex;flex-direction:column}
+.q .kind{font-size:14px;opacity:.85;margin:0 0 14px}
+.q .ask{font-size:22px;line-height:1.6;font-weight:700;margin:0;text-wrap:pretty}
+.q .ans{margin-top:22px;padding-top:18px;border-top:1px solid #ffffff40}
+.q .ans strong{font-size:26px;line-height:1.4;color:#ffd9a0;display:block}
+.q .ans p{margin:10px 0 0}
+.q .foot{margin-top:auto;padding-top:24px;display:grid;gap:10px}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.q .ghost{border:1px solid #ffffff70;color:#fff}
+.q [aria-pressed=true]{background:#fff;color:#0f4a3c;font-weight:700}
+.q .primary{margin:0}
+/* 下から出る紙 */
+dialog{border:0;padding:0;background:var(--bg);color:var(--ink);width:100%;max-width:680px;max-height:92dvh;margin:auto auto 0;border-radius:18px 18px 0 0;overflow-y:auto}
+dialog::backdrop{background:#0008}
+#sheet-body{padding:12px 18px calc(var(--safe-b) + 24px)}
+label{display:block;font-size:14px;color:var(--sub);margin-top:14px}
+label>*{margin-top:4px;color:var(--ink)}
+.box{background:var(--card);border-radius:12px;padding:14px 16px;margin-top:14px}
+.box p{margin:4px 0 0;white-space:pre-line}
+.warn{border:2px solid var(--accent)}
+.acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}.acts>*{flex:1 1 140px}
+.small{font-size:14px;color:var(--sub);margin:6px 0 0}
+#toast{position:fixed;left:16px;right:16px;bottom:calc(var(--safe-b) + 80px);z-index:9;max-width:480px;margin:auto;background:#14251f;color:#fff;border-radius:12px;padding:12px 16px;text-align:center;opacity:0;pointer-events:none;transition:opacity .2s}
+#toast.on{opacity:1}
+@media(prefers-reduced-motion:reduce){#toast{transition:none}}

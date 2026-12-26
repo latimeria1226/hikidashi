@@ -1,0 +1,21 @@
+{
+  "name": "hikidashi",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "directories": {
+    "test": "test"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "vendor": "esbuild @anthropic-ai/sdk --bundle --format=esm --platform=browser --minify --outfile=vendor/anthropic.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "devDependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
+    "esbuild": "^0.28.2"
+  }
+}
