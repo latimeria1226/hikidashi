@@ -2,6 +2,7 @@ import * as db from './db.js';
 import * as ai from './ai.js';
 import { parseMemo } from './parse.js';
 import { buildPlan, pickRecall, shuffle } from './plan.js';
+import { readText } from './file.js';
 import { SHELVES, shelfOf } from './shelf.js';
 import { STARTER } from './starter.js';
 
@@ -24,6 +25,7 @@ let hasKey = false;
 let view = 'write';
 let openCat = null;
 
+const VERSION = 3; // sw.js の番号と揃える
 const NONE = '未分類';
 const catOf = (i) => i.cat || NONE;
 const titleOf = (i) => i.title || i.term;
@@ -31,6 +33,8 @@ const byNew = (a, b) => b.created - a.created || b.seq - a.seq;
 
 let toastTimer;
 function toast(msg) {
+  // 開いている画面（dialog）の外に置くと裏に隠れるので、その中へ移す
+  ($('sheet').open ? $('sheet') : document.body).append($('toast'));
   $('toast').textContent = msg;
   $('toast').classList.add('on');
   clearTimeout(toastTimer);
@@ -396,11 +400,21 @@ async function openSettings() {
   });
 
   const paste = h('textarea', { rows: 5, placeholder: 'メモ帳の中身をそのまま貼り付け' });
-  const pick = (accept, fn) => h('input', { type: 'file', accept, onchange: async (e) => { const f = e.target.files[0]; if (f) await fn(await f.text()); e.target.value = ''; } });
+  const result = h('p', { id: 'import-result', role: 'status' });
+  // iPhoneでは形式を絞ると .md が選べないことがあるので、絞らずに中身で判断する
+  const pick = (fn, say) => h('input', { type: 'file', onchange: async (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    say('読み込んでいます…');
+    try { await fn(await readText(f)); } catch (err) { say(err.message); }
+    e.target.value = '';
+  } });
+  const say = (t) => { result.textContent = t; };
   const doImport = async (t) => {
     const r = await addMemo(t);
     paste.value = '';
-    toast(r.added ? `${r.added}件を取り込みました${r.skipped ? `（重複${r.skipped}件は除外）` : ''}` : '新しいメモはありませんでした');
+    if (r.added) say(`${r.added}件を取り込みました。${r.skipped ? `重複していた${r.skipped}件は除きました。` : ''}${hasKey ? 'AIが順番に整理していきます。' : ''}`);
+    else say(r.skipped ? `${r.skipped}件すべて、もう取り込み済みです。図鑑で見られます。` : 'メモが見つかりませんでした。ファイルの中身を確認してください。');
   };
 
   sheet('設定',
@@ -413,11 +427,12 @@ async function openSettings() {
     h('div', { className: 'box' }, h('b', {}, '今あるメモを取り込む'),
       h('label', {}, '貼り付け', paste),
       btn('取り込む', 'primary', () => (paste.value.trim() ? doImport(paste.value) : toast('メモを貼り付けてください'))),
-      h('label', {}, 'またはファイル（.md / .txt）', pick('.md,.txt,text/*', doImport))),
+      h('label', {}, 'またはファイル（.md / .txt）', pick(doImport, say)), result),
     h('div', { className: 'box' }, h('b', {}, 'バックアップ'),
       h('p', { className: 'small' }, 'メモはこの端末の中だけにあります。アプリを消すと一緒に消えるので、ときどき書き出してください。APIキーは含みません。'),
       btn('書き出す', 'primary', exportData),
-      h('label', {}, 'バックアップから戻す', pick('.json,application/json', importData))));
+      h('label', {}, 'バックアップから戻す', pick(importData, toast)),
+    h('p', { className: 'small' }, `バージョン ${VERSION}`)));
 }
 
 async function exportData() {
@@ -495,4 +510,9 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) enri
 await load();
 show('write');
 enrichAll();
+// 新しい版が届いたら、書きかけや開いている画面がないときだけ切り替える
+const hadWorker = !!navigator.serviceWorker?.controller;
+navigator.serviceWorker?.addEventListener('controllerchange', () => {
+  if (hadWorker && !enriching && !loading && !$('sheet').open) location.reload();
+});
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(console.warn);
