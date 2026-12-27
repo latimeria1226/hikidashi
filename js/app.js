@@ -25,7 +25,7 @@ let hasKey = false;
 let view = 'write';
 let openCat = null;
 
-const VERSION = 4; // sw.js の番号と揃える
+const VERSION = 5; // sw.js の番号と揃える
 const NONE = '未分類';
 const catOf = (i) => i.cat || NONE;
 const titleOf = (i) => i.title || i.term;
@@ -252,11 +252,12 @@ function editItem(id) {
 }
 
 /* ---- クイズ ---- */
-const knownTerms = () => shuffle(items).slice(0, 500).map(titleOf);
+const knownTerms = () => shuffle(items).slice(0, 120).map(titleOf);
 let current = null;
 let revealed = false;
 let loading = null;
 let loadCtl = null;
+let loadState = {};
 let quizError = '';
 
 const canRecall = (i) => i.note.length >= 8 && !i.note.includes(i.term) && i.term.length <= 20;
@@ -275,16 +276,16 @@ function loadQuiz() {
   loading = (async () => {
     try {
       // 手元に問題がないときは、早く出せるように少なめに頼む
-      const plan = buildPlan(items).slice(0, quiz.some((q) => q.state === 'wait') ? 10 : 5);
+      const plan = buildPlan(items).slice(0, quiz.some((q) => q.state === 'wait') ? 6 : 4);
       const rated = (r) => quiz.filter((q) => q.rate === r).slice(-15).map((q) => q.q);
       const out = await ai.makeQuiz({
         request: (await db.getKV('wish')) || '',
         plan: plan.map(({ id, ...p }) => p),
         knownTerms: knownTerms(),
-        asked: quiz.slice(-200).map((q) => q.a),
+        asked: quiz.slice(-80).map((q) => q.a),
         liked: rated('good'),
         disliked: rated('bad'),
-      }, ctl.signal);
+      }, ctl.signal, loadState = {});
       const seen = new Set(quiz.map((q) => q.a));
       const fresh = out
         .map(({ ok, planIndex, ...x }, n) => ({
@@ -312,6 +313,10 @@ function resumeQuiz() {
   if (!loading || !hiddenAt || Date.now() - hiddenAt < 15000) return;
   setTimeout(() => { if (loading && loadCtl === ctl && !document.hidden) ctl.abort(); }, 5000);
 }
+
+// 待っている間、どの段階かを見せる
+const waitText = () => (loadState.began ? `${loadState.label}・${loadState.phase}・${Math.round((Date.now() - loadState.began) / 1000)}秒` : '');
+setInterval(() => { const e = $('quiz-wait'); if (e && loading) e.textContent = waitText(); }, 1000);
 
 function nextQuiz() {
   revealed = false;
@@ -354,6 +359,7 @@ function renderQuiz() {
     const msg = loading ? 'AIが面白そうな問題を探しています。少しだけお待ちください。'
       : quizError || (hasKey ? '今は出せる問題がありません。' : '見本はここまでです。設定でAPIキーを入れると、新しい問題が出続けます。');
     box.replaceChildren(h('div', { className: 'q' }, h('p', { className: 'ask' }, msg),
+      loading && h('p', { id: 'quiz-wait', className: 'kind' }, waitText()),
       loading && h('div', { className: 'foot' },
         items.some(canRecall) && btn('待つ間、メモから1問', 'primary', () => { current = localRecall() || null; revealed = false; renderQuiz(); }),
         btn('やり直す', 'ghost', () => loadCtl.abort())),
@@ -364,7 +370,7 @@ function renderQuiz() {
   const foot = h('div', { className: 'foot' });
   const card = h('div', { className: 'q' },
     q.local && quizError && h('p', { className: 'small' }, `新しい問題を用意できませんでした。${quizError}`),
-    h('p', { className: 'kind' }, [q.cat, name, q.sample && '見本'].filter(Boolean).join('・')),
+    h('p', { className: 'kind' }, [q.cat, name, q.sample && '見本', q.unchecked && '事実確認なし'].filter(Boolean).join('・')),
     h('p', { className: 'ask note' }, q.q));
   if (!revealed) {
     foot.append(btn('答えを見る', 'primary', () => { revealed = true; renderQuiz(); }));

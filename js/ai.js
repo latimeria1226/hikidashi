@@ -37,36 +37,35 @@ function explain(e) {
   return new AIError('AIの応答をうまく読み取れませんでした。');
 }
 
-const LIMIT = 150000; // これ以上は待たない
+const FIRST = 30000; // 最初の反応を待つ時間
+const THINK = 60000; // 反応があってから、文章が出始めるまで待つ時間
+const FLOW = 20000; // 文章が途切れてから待つ時間
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+class SlowError extends AIError {}
 // 一時的な不調だけやり直す。鍵や残高など、待っても直らないものは除く
-const retryable = (e) => !(e instanceof AIError) && !(e.status >= 400 && e.status < 500);
+const retryable = (e) => e instanceof SlowError || (!(e instanceof AIError) && !(e.status >= 400 && e.status < 500));
 
-// 通信が黙って止まっても必ず終わるように、全体に時間制限を付ける
-async function ask(task, data, schema, effort, signal) {
+// 1回分。黙って止まっても必ず終わるように、段階ごとに待つ時間を決める
+async function attempt(req, state, signal) {
   const ctl = new AbortController();
+  const began = Date.now();
+  const sec = () => Math.round((Date.now() - began) / 1000);
   let timer;
   let cancel;
+  let arm;
   const stop = new Promise((_, ng) => {
-    timer = setTimeout(() => ng(new AIError('AIの返事が時間内に届きませんでした。通信状況を確認して、もう一度お試しください。')), LIMIT);
+    arm = (ms) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => ng(new SlowError(`AIの返事が時間内に届きませんでした（${req.label}・${state.phase}・${sec()}秒・${state.chars}字${req.light ? '・軽量' : ''}・${state.model}）。`)), ms);
+    };
     cancel = () => ng(new AIError('中断しました。'));
     if (signal?.aborted) cancel();
     else signal?.addEventListener('abort', cancel);
   });
-  const work = async () => {
-    try { return await askOnce(task, data, schema, effort, ctl.signal); } catch (e) {
-      if (ctl.signal.aborted || !retryable(e)) throw e;
-      console.warn(e);
-      await sleep(1500);
-      if (ctl.signal.aborted) throw e;
-      return askOnce(task, data, schema, effort, ctl.signal);
-    }
-  };
+  Object.assign(state, { label: req.label, phase: '準備中', chars: 0, began, model: '' });
+  arm(FIRST);
   try {
-    return await Promise.race([work(), stop]);
-  } catch (e) {
-    console.warn(e);
-    throw explain(e);
+    return await Promise.race([askOnce(req, state, arm, ctl.signal), stop]);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', cancel);
@@ -74,27 +73,55 @@ async function ask(task, data, schema, effort, signal) {
   }
 }
 
-async function askOnce(task, data, schema, effort, signal) {
+async function ask(task, data, schema, effort, { label = 'AI', signal, state = {} } = {}) {
+  const req = { task, data, schema, effort, label };
+  try {
+    try { return await attempt(req, state, signal); } catch (e) {
+      if (signal?.aborted || !retryable(e)) throw e;
+      console.warn(e);
+      if (!(e instanceof SlowError)) await sleep(1500);
+      // 時間切れのあとは、考える時間を省いて頼み直す
+      return await attempt({ ...req, light: e instanceof SlowError }, state, signal);
+    }
+  } catch (e) {
+    console.warn(e);
+    throw explain(e);
+  }
+}
+
+async function askOnce({ task, data, schema, effort, light }, state, arm, signal) {
   const apiKey = await db.getKV('apiKey');
   if (!apiKey) throw new AIError('APIキーが未設定です。');
   const model = (await db.getKV('model')) || DEFAULT_MODEL;
+  state.model = model.replace('claude-', '');
   // 鍵は利用者自身のもので、この端末の中だけに保存している
   // SDK任せの再試行は、サーバーが指定した長い待ち時間を黙って待つので使わない
   const client = new Anthropic({ apiKey, dangerouslyAllowBrowser: true, maxRetries: 0 });
-  // 少しずつ受け取り、返事を待つ間に接続を切られにくくする
-  const res = await client.messages.stream({
+  state.phase = '返事待ち';
+  const stream = client.messages.stream({
     model,
     max_tokens: 16000,
     system: `${RULES}\n\n${task}`,
     messages: [{ role: 'user', content: `<data>\n${JSON.stringify(data)}\n</data>` }],
-    output_config: { effort, format: { type: 'json_schema', schema } },
-  }, { signal }).finalMessage();
+    // Sonnet 5.6 は考えるのを止められないので、浅くするだけ
+    ...(light && model.includes('haiku') ? { thinking: { type: 'disabled' } } : {}),
+    output_config: { effort: light ? 'low' : effort, format: { type: 'json_schema', schema } },
+  }, { signal });
+  stream.on('streamEvent', (e) => {
+    if (e.type === 'message_start') { state.phase = '考え中'; arm(THINK); }
+    if (e.type === 'content_block_delta' && e.delta.type === 'text_delta') {
+      state.phase = '書き込み中';
+      state.chars += e.delta.text.length;
+      arm(FLOW);
+    }
+  });
+  const res = await stream.finalMessage();
   const u = (await db.getKV('usage')) || { usd: 0, calls: 0 };
   const p = MODELS[model] || MODELS[DEFAULT_MODEL];
   u.usd += (res.usage.input_tokens * p.in + res.usage.output_tokens * p.out) / 1e6;
   u.calls += 1;
   await db.setKV('usage', u);
-  if (res.stop_reason !== 'end_turn') throw new AIError('AIが回答を最後まで作れませんでした。');
+  if (res.stop_reason !== 'end_turn') throw new AIError(`AIが回答を最後まで作れませんでした（${res.stop_reason}）。`);
   return JSON.parse(res.content.filter((b) => b.type === 'text').at(-1).text);
 }
 
@@ -117,7 +144,7 @@ export async function enrich(items, subs) {
   return r.items;
 }
 
-export async function makeQuiz(data, signal) {
+export async function makeQuiz(data, signal, state = {}) {
   const r = await ask(
     `知識を広げるのが好きな人のために、一問一答を作る。勉強ではなく、気が向いたときに楽しむもの。
 plan の各要素につき1問を、同じ順で作る。
@@ -141,21 +168,28 @@ plan の各要素につき1問を、同じ順で作る。
         cat: str, q: str, a: str, explain: str, term: str,
       })),
     }),
-    'medium', signal,
+    'low', { label: '問題作り', signal, state },
   );
   const qs = r.questions.filter((x) => x.q && x.a);
   if (!qs.length) throw new AIError('問題を作れませんでした。もう一度お試しください。');
 
   // 作った本人の思い込みを減らすため、別の呼び出しで事実確認する
-  const v = await ask(
+  let v;
+  try {
+    v = await ask(
     `クイズの校閲者として、一問ずつ事実を独立に確かめる。
 答えや解説に誤りがある、答えが複数ありえる、問題文に答えが含まれている、確信が持てない、のいずれかなら ok を false にする。n は入力の番号。`,
     { questions: qs.map(({ q, a, explain }, n) => ({ n, q, a, explain })) },
     obj({ results: arr(obj({ n: int, ok: bool })) }),
-    'medium', signal,
-  );
+    'low', { label: '事実確認', signal, state },
+    );
+  } catch (e) {
+    // 確認だけが間に合わないときは、その旨を付けて出す
+    if (signal?.aborted || !(e instanceof SlowError)) throw e;
+    v = { results: qs.map((_, n) => ({ n, ok: true })), skipped: true };
+  }
   const ok = new Set(v.results.filter((x) => x.ok).map((x) => x.n));
-  return qs.map((x, n) => ({ ...x, planIndex: r.questions.indexOf(x), ok: ok.has(n) })).filter((x) => x.ok);
+  return qs.map((x, n) => ({ ...x, planIndex: r.questions.indexOf(x), unchecked: !!v.skipped, ok: ok.has(n) })).filter((x) => x.ok);
 }
 
 export const dig = (item, knownTerms) => ask(
