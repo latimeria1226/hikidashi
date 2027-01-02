@@ -23,7 +23,7 @@ let openCat = null;
 let bookView = 'list'; // 図鑑の見方（list / map / time）
 let mode = MIX; // 選んでいるクイズの形式
 
-const VERSION = 11; // sw.js の番号と揃える
+const VERSION = 12; // sw.js の番号と揃える
 const NONE = '未分類';
 const catOf = (i) => i.cat || NONE;
 const titleOf = (i) => i.title || i.term;
@@ -120,7 +120,7 @@ async function tidyAll() {
       const o = got.get(n);
       const tries = (now.tidyTries || 0) + 1;
       if (!o) { await saveItem({ ...now, tidyTries: tries, tv: tries >= 3 ? TITLE_VERSION : 0 }); continue; }
-      const title = o.title.trim();
+      const title = (o.title || '').trim();
       const ok = title && title !== titleOf(now) && title.length <= 24 && !title.includes('。');
       await saveItem({
         ...now, tv: TITLE_VERSION,
