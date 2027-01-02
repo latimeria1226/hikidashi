@@ -47,6 +47,7 @@ function explain(e) {
 
 const FIRST = 30000; // 最初の反応を待つ時間
 const THINK = 60000; // 反応があってから、文章が出始めるまで待つ時間
+const QUICK = 20000; // 1問だけの短い頼みごとで、上の二つの代わりに使う
 const FLOW = 20000; // 文章が途切れてから待つ時間
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 class SlowError extends AIError {}
@@ -71,7 +72,7 @@ async function attempt(req, state, signal) {
     else signal?.addEventListener('abort', cancel);
   });
   Object.assign(state, { label: req.label, phase: '準備中', chars: 0, began, model: '' });
-  arm(FIRST);
+  arm(req.quick ? QUICK : FIRST);
   try {
     return await Promise.race([askOnce(req, state, arm, ctl.signal), stop]);
   } finally {
@@ -81,8 +82,8 @@ async function attempt(req, state, signal) {
   }
 }
 
-async function ask(task, data, schema, effort, { label = 'AI', signal, state = {} } = {}) {
-  const req = { task, data, schema, effort, label };
+async function ask(task, data, schema, effort, { label = 'AI', signal, state = {}, quick = false } = {}) {
+  const req = { task, data, schema, effort, label, quick };
   try {
     try { return await attempt(req, state, signal); } catch (e) {
       if (signal?.aborted || !retryable(e)) throw e;
@@ -97,7 +98,14 @@ async function ask(task, data, schema, effort, { label = 'AI', signal, state = {
   }
 }
 
-async function askOnce({ task, data, schema, effort, light }, state, arm, signal) {
+// 同時に何件も終わるので、数え漏れのないよう順番に足す
+let adding = Promise.resolve();
+const addUsage = (usd) => (adding = adding.catch(() => {}).then(async () => {
+  const u = (await db.getKV('usage')) || { usd: 0, calls: 0 };
+  await db.setKV('usage', { ...u, usd: u.usd + usd, calls: u.calls + 1 });
+}));
+
+async function askOnce({ task, data, schema, effort, light, quick }, state, arm, signal) {
   const apiKey = await db.getKV('apiKey');
   if (!apiKey) throw new AIError('APIキーが未設定です。');
   const model = (await db.getKV('model')) || DEFAULT_MODEL;
@@ -116,7 +124,7 @@ async function askOnce({ task, data, schema, effort, light }, state, arm, signal
     output_config: { effort: light ? 'low' : effort, format: { type: 'json_schema', schema } },
   }, { signal });
   stream.on('streamEvent', (e) => {
-    if (e.type === 'message_start') { state.phase = '考え中'; arm(THINK); }
+    if (e.type === 'message_start') { state.phase = '考え中'; arm(quick ? QUICK : THINK); }
     if (e.type === 'content_block_delta' && e.delta.type === 'text_delta') {
       state.phase = '書き込み中';
       state.chars += e.delta.text.length;
@@ -124,11 +132,8 @@ async function askOnce({ task, data, schema, effort, light }, state, arm, signal
     }
   });
   const res = await stream.finalMessage();
-  const u = (await db.getKV('usage')) || { usd: 0, calls: 0 };
   const p = MODELS[model] || MODELS[DEFAULT_MODEL];
-  u.usd += (res.usage.input_tokens * p.in + res.usage.output_tokens * p.out) / 1e6;
-  u.calls += 1;
-  await db.setKV('usage', u);
+  await addUsage((res.usage.input_tokens * p.in + res.usage.output_tokens * p.out) / 1e6);
   if (res.stop_reason !== 'end_turn') throw new AIError(`AIが回答を最後まで作れませんでした（${res.stop_reason}）。`);
   return JSON.parse(res.content.filter((b) => b.type === 'text').at(-1).text);
 }
@@ -203,7 +208,9 @@ ${CARD_GUIDE}`,
   return r.items;
 }
 
+// 早く出せるよう、呼ぶ側で1問ずつに分けて同時に頼む
 export async function makeQuiz(data, signal, state = {}) {
+  const open = data.plan.some((p) => !p.cat);
   const r = await ask(
     `知識を広げるのが好きな人のために、クイズを作る。勉強ではなく、気が向いたときに楽しむもの。
 plan の各要素につき1問を、同じ順で作る。
@@ -220,7 +227,8 @@ ${[...new Set(data.plan.map((p) => p.fmt))].map((id) => `- ${id}：${FORMATS.fin
 - asked の答えと同じものは出さない。liked に近い方向を増やし、disliked に近いものは避ける
 - request は本人からの要望なので尊重する
 出力:
-- cat: 問題の内容に合う棚。plan に cat があればそれを使う。q: 問題文。a: 答え。explain: 答えの背景が面白く伝わる120字程度の解説
+- cat: ${open ? `問題の内容に合う${CAT}` : 'plan の cat をそのまま使う'}
+- q: 問題文。a: 答え。explain: 答えの背景が面白く伝わる120字程度の解説
 - term: 知識集に載せる見出し語。通常は答えそのもの
 - gloss: 知識集に載せる、term の説明。${GLOSS}。問題文を読んでいない人にも分かるようにする
 - wiki: ${WIKI}`,
@@ -232,12 +240,15 @@ ${[...new Set(data.plan.map((p) => p.fmt))].map((id) => `- ${id}：${FORMATS.fin
         cat: shelf, q: str, a: str, options: arr(str), explain: str, term: str, gloss: str, wiki: str,
       })),
     }),
-    'low', { label: '問題作り', signal, state },
+    'low', { label: '問題作り', signal, state, quick: true },
   );
   const qs = r.questions.map((x, planIndex) => fit({ ...x, planIndex })).filter(Boolean);
   if (!qs.length) throw new AIError('問題を作れませんでした。もう一度お試しください。');
+  return qs;
+}
 
-  // 作った本人の思い込みを減らすため、別の呼び出しで事実確認する
+// 作った本人の思い込みを減らすため、別の呼び出しで事実確認する
+export async function checkQuiz(qs, signal, state = {}) {
   let v;
   try {
     v = await ask(
@@ -246,7 +257,7 @@ ${[...new Set(data.plan.map((p) => p.fmt))].map((id) => `- ${id}：${FORMATS.fin
 fmt ごとに見る点：choice・photo・zoom は options のうち正解が一つだけか。tf は q の真偽と a が合っているか。odd は残り3つの共通点が事実で、別の答えがありえないか。order は options の並びが q の基準どおりか。hints は options がすべて a に当てはまるか。kanji は a が q の正しい読みか。`,
     { questions: qs.map(({ fmt, q, a, options, explain, gloss }, n) => ({ n, fmt, q, a, options, explain, gloss })) },
     obj({ results: arr(obj({ n: int, ok: bool })) }),
-    'low', { label: '事実確認', signal, state },
+    'low', { label: '事実確認', signal, state, quick: true },
     );
   } catch (e) {
     // 確認だけが間に合わないときは、その旨を付けて出す
@@ -254,7 +265,7 @@ fmt ごとに見る点：choice・photo・zoom は options のうち正解が一
     v = { results: qs.map((_, n) => ({ n, ok: true })), skipped: true };
   }
   const ok = new Set(v.results.filter((x) => x.ok).map((x) => x.n));
-  return qs.map((x, n) => ({ ...x, unchecked: !!v.skipped, ok: ok.has(n) })).filter((x) => x.ok);
+  return qs.map((x, n) => ({ ...x, unchecked: !!v.skipped, ok: ok.has(n) })).filter((x) => x.ok).map(({ ok: _, ...x }) => x);
 }
 
 export const dig = (item, knownTerms) => ask(

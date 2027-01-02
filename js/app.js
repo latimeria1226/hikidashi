@@ -23,7 +23,7 @@ let openCat = null;
 let bookView = 'list'; // 図鑑の見方（list / map / time）
 let mode = MIX; // 選んでいるクイズの形式
 
-const VERSION = 12; // sw.js の番号と揃える
+const VERSION = 13; // sw.js の番号と揃える
 const NONE = '未分類';
 const catOf = (i) => i.cat || NONE;
 const titleOf = (i) => i.title || i.term;
@@ -657,9 +657,6 @@ function editItem(id) {
 const knownTerms = () => shuffle(items).slice(0, 120).map(titleOf);
 let current = null;
 let revealed = false;
-let loading = null;
-let loadCtl = null;
-let loadState = {};
 let quizError = '';
 
 const canRecall = (i) => i.note.length >= 8 && !i.note.includes(i.term) && i.term.length <= 20;
@@ -680,76 +677,109 @@ function mixUp(list) {
 }
 
 // 写真の問題には写真を付ける。答えの記事に代表写真がないものは出さない
-async function withPhotos(list, signal) {
+async function withPhoto(q) {
   const plain = (t) => t.replace(/[（(].*?[)）]|[\s・=＝]/g, '');
-  const out = [];
-  for (const q of list) {
-    if (!isPhoto(q)) { out.push(q); continue; }
-    Object.assign(loadState, { label: '写真探し', phase: q.cat, began: Date.now() });
-    let ref = await wiki.article(q.a).catch(() => null);
-    if (!ref?.photo && q.wiki && q.wiki !== q.a) {
-      const other = await wiki.article(q.wiki).catch(() => null);
-      // 別のものの写真を出さないよう、記事名が答えと重なるときだけ使う
-      if (other && (plain(other.title).includes(plain(q.a)) || plain(q.a).includes(plain(other.title)))) ref = other;
-    }
-    if (signal.aborted) throw new Error('中断しました。');
-    if (ref?.photo) out.push({ ...q, ref, photo: ref.photo, wiki: ref.title });
+  let ref = await wiki.article(q.a).catch(() => null);
+  if (!ref?.photo && q.wiki && q.wiki !== q.a) {
+    const other = await wiki.article(q.wiki).catch(() => null);
+    // 別のものの写真を出さないよう、記事名が答えと重なるときだけ使う
+    if (other && (plain(other.title).includes(plain(q.a)) || plain(q.a).includes(plain(other.title)))) ref = other;
   }
-  return out;
+  return ref?.photo ? { ...q, ref, photo: ref.photo, wiki: ref.title } : null;
+}
+// Wikipediaは続けて頼むと断られるので、写真だけは1件ずつ順番に探す
+let photoTurn = Promise.resolve();
+const queuePhoto = (q) => (photoTurn = photoTurn.then(() => withPhoto(q)));
+
+/* 1問を1件の仕事として同時に頼み、できたものから出す。手元が減る前に次を頼んでおく */
+const KEEP = 5; // 手元がこの数以下になったら
+const ORDER = 4; // この数だけ頼む
+const GIVE_UP = 4; // 続けてこの数だめなら、いったん止める
+const jobs = new Set();
+const tried = new Set();
+let dry = 0;
+let lastError = '';
+const busy = () => [...jobs].filter((j) => mode === MIX || j.fmt === mode);
+const freshStart = () => { quizError = ''; dry = 0; tried.clear(); };
+
+async function stockUp() {
+  if (!hasKey || !navigator.onLine || document.hidden || dry >= GIVE_UP) return;
+  const mine = busy().length;
+  const live = [...quiz, ...jobs];
+  const recent = live.filter((q) => q.kind !== 'recall').slice(-40).map((q) => q.cat);
+  const fmts = live.slice(-40).map((q) => formatOf(q).id);
+  if (mine <= 2 && waiting().length + mine <= KEEP) {
+    buildPlan(items, { recent, fmts, mode, size: ORDER }).forEach(startJob);
+    return;
+  }
+  // 手が空いていたら、形式を切り替えてもすぐ出せるよう、まだない形式を1問ずつ用意する
+  if (jobs.size || ((await db.getKV('model')) || ai.DEFAULT_MODEL) !== ai.DEFAULT_MODEL || jobs.size) return;
+  FORMATS.filter((f) => !tried.has(f.id) && !quiz.some((q) => q.state === 'wait' && formatOf(q).id === f.id)).slice(0, 3).forEach((f) => {
+    tried.add(f.id);
+    buildPlan([], { recent, fmts, mode: f.id, size: 1 }).forEach(startJob);
+  });
 }
 
-function loadQuiz() {
-  if (loading || !hasKey) return loading;
-  quizError = '';
-  const ctl = loadCtl = new AbortController();
-  loading = (async () => {
-    try {
-      // 手元に問題がないときは、早く出せるように少なめに頼む
-      const recent = quiz.filter((q) => q.kind !== 'recall').slice(-40).map((q) => q.cat);
-      const fmts = quiz.slice(-40).map((q) => formatOf(q).id);
-      const plan = buildPlan(items, { recent, fmts, mode, size: waiting().length ? 6 : 4 });
-      const rated = (r) => quiz.filter((q) => q.rate === r).slice(-15).map((q) => q.q);
-      const out = await ai.makeQuiz({
-        request: (await db.getKV('wish')) || '',
-        plan: plan.map(({ id, ...p }) => p),
-        knownTerms: knownTerms(),
-        asked: quiz.slice(-80).map((q) => (keyOf(q) === q.a ? q.a : q.term || q.q)),
-        liked: rated('good'),
-        disliked: rated('bad'),
-      }, ctl.signal, loadState = {});
-      const seen = new Set(quiz.map(keyOf));
-      const made = out
-        .map(({ ok, planIndex, ...x }, n) => ({
-          ...x, show: x.fmt === 'tf' ? x.options : x.options.length && x.fmt !== 'hints' ? mixUp(x.options) : undefined,
-          cat: exactShelf(x.cat) || plan[planIndex]?.cat || '', id: crypto.randomUUID(), at: Date.now() + n, state: 'wait', itemId: x.kind === 'recall' ? plan[planIndex]?.id : undefined,
-        }))
-        .filter((x) => x.kind === 'recall' || !seen.has(keyOf(x)));
-      const fresh = await withPhotos(made, ctl.signal);
-      if (!fresh.length) throw new Error('良い問題が残りませんでした。もう一度お試しください。');
-      quiz.push(...fresh);
-      await db.putAll('quiz', fresh);
-    } catch (e) {
+async function startJob(plan) {
+  const job = { fmt: plan.fmt, cat: plan.cat, kind: plan.kind, at: Date.now(), ctl: new AbortController(), state: {} };
+  jobs.add(job);
+  const { signal } = job.ctl;
+  try {
+    const { id, ...p } = plan;
+    const rated = (r) => quiz.filter((q) => q.rate === r).slice(-15).map((q) => q.q);
+    const [made] = await ai.makeQuiz({
+      request: (await db.getKV('wish')) || '',
+      plan: [p],
+      knownTerms: knownTerms(),
+      asked: quiz.slice(-80).map((q) => (keyOf(q) === q.a ? q.a : q.term || q.q)),
+      liked: rated('good'),
+      disliked: rated('bad'),
+    }, signal, job.state);
+    const again = () => made.kind !== 'recall' && quiz.some((q) => keyOf(q) === keyOf(made));
+    const none = () => { throw new Error('良い問題が残りませんでした。もう一度お試しください。'); };
+    // 頼んだ形式と違うものを受け取ると、その形式が足りないまま頼み続けてしまう
+    if (made.fmt !== plan.fmt || again()) none();
+    const [[ok], pic] = await Promise.all([ai.checkQuiz([made], signal, job.state), isPhoto(made) ? queuePhoto(made) : made]);
+    if (signal.aborted) throw new Error('中断しました。');
+    if (!ok || !pic || again()) none();
+    const { planIndex, ...x } = { ...pic, unchecked: ok.unchecked };
+    const q = {
+      ...x, show: x.fmt === 'tf' ? x.options : x.options.length && x.fmt !== 'hints' ? mixUp(x.options) : undefined,
+      cat: exactShelf(x.cat) || plan.cat || '', id: crypto.randomUUID(), at: Date.now(), state: 'wait', itemId: x.kind === 'recall' ? id : undefined,
+    };
+    quiz.push(q);
+    dry = 0;
+    await db.put('quiz', q);
+  } catch (e) {
+    if (!signal.aborted) {
       console.warn(e);
-      quizError = ctl.signal.aborted ? '' : e?.message || '問題を用意できませんでした。もう一度お試しください。';
+      dry++;
+      lastError = e?.message || '問題を用意できませんでした。もう一度お試しください。';
     }
-    loading = null;
-    if (!current) nextQuiz();
-    else if (ctl.signal.aborted) loadQuiz();
-  })();
-  return loading;
+  }
+  jobs.delete(job);
+  if (dry >= GIVE_UP && !busy().length) quizError = lastError;
+  if (view === 'quiz' && !current) nextQuiz();
+  else stockUp();
 }
 
 // iPhoneは画面を離れると通信を止めるので、戻ってもしばらく届かなければ頼み直す
 let hiddenAt = 0;
 function resumeQuiz() {
-  const ctl = loadCtl;
-  if (!loading || !hiddenAt || Date.now() - hiddenAt < 15000) return;
-  setTimeout(() => { if (loading && loadCtl === ctl && !document.hidden) ctl.abort(); }, 5000);
+  const old = [...jobs];
+  if (!old.length) return stockUp();
+  if (!hiddenAt || Date.now() - hiddenAt < 15000) return;
+  setTimeout(() => { if (!document.hidden) old.forEach((j) => jobs.has(j) && j.ctl.abort()); }, 5000);
 }
 
 // 待っている間、どの段階かを見せる
-const waitText = () => (loadState.began ? `${loadState.label}・${loadState.phase}・${Math.round((Date.now() - loadState.began) / 1000)}秒` : '');
-setInterval(() => { const e = $('quiz-wait'); if (e && loading) e.textContent = waitText(); }, 1000);
+function waitText() {
+  const list = busy();
+  if (!list.length) return '';
+  const step = list.some((j) => j.state.label === '事実確認') ? '事実確認' : '問題作り';
+  return `${list.length}問を同時に用意しています・${step}・${Math.round((Date.now() - Math.min(...list.map((j) => j.at))) / 1000)}秒`;
+}
+setInterval(() => { const e = $('quiz-wait'); if (e) e.textContent = waitText(); }, 1000);
 
 function nextQuiz() {
   const last = current?.fmt;
@@ -759,7 +789,9 @@ function nextQuiz() {
     const wait = waiting();
     // 同じ形式が続かないように選ぶ
     current = wait.find((q) => mode !== MIX || q.fmt !== last) || wait[0] || null;
-    if (wait.length <= 3 && navigator.onLine && !quizError) loadQuiz();
+    stockUp();
+    // 次の写真は先に読み込んでおく
+    wait.filter((q) => q !== current && q.photo).slice(0, 2).forEach((q) => { Object.assign(new Image(), { referrerPolicy: 'no-referrer', src: q.photo }); });
     if (!current && (quizError || !navigator.onLine)) current = localRecall() || null;
   } else {
     // 見本とメモからの出題を交互に
@@ -783,7 +815,7 @@ async function finish(result) {
     else { quiz.splice(at, 1); quiz.push(done); }
     await db.put('quiz', done);
   }
-  quizError = '';
+  freshStart();
   nextQuiz();
   scrollTo(0, 0);
 }
@@ -802,11 +834,9 @@ async function setMode(id) {
   if (id === mode) return;
   mode = id;
   await db.setKV('mode', id);
-  quizError = '';
+  freshStart();
   current = null;
   renderModes();
-  // 別の形式を用意している途中なら、やめて選ばれた形式を頼む
-  if (loading) loadCtl.abort();
   nextQuiz();
 }
 
@@ -866,6 +896,7 @@ function orderList(q) {
 function renderQuiz() {
   const box = $('quiz');
   const q = current;
+  const loading = busy().length > 0;
   if (!q) {
     shownId = null;
     const msg = loading ? '面白そうな問題を探しています'
@@ -875,8 +906,8 @@ function renderQuiz() {
       loading && h('p', { id: 'quiz-wait', className: 'kind' }, waitText()),
       loading && h('div', { className: 'foot' },
         items.some(canRecall) && btn('待つ間、メモから1問', 'primary', () => { current = localRecall() || null; revealed = false; play = { shown: 1, zoom: 0, order: [] }; renderQuiz(); }),
-        btn('やり直す', 'ghost', () => loadCtl.abort())),
-      !loading && h('div', { className: 'foot' }, hasKey ? btn('もう一度探す', 'primary', () => { quizError = ''; nextQuiz(); }) : btn('設定を開く', 'primary', openSettings)));
+        btn('やり直す', 'ghost', () => { freshStart(); busy().forEach((j) => j.ctl.abort()); })),
+      !loading && h('div', { className: 'foot' }, hasKey ? btn('もう一度探す', 'primary', () => { freshStart(); nextQuiz(); }) : btn('設定を開く', 'primary', openSettings)));
     box.replaceChildren(card);
     return;
   }
@@ -951,7 +982,7 @@ async function openSettings() {
     try {
       await ai.testKey();
       toast('AIにつながりました');
-      quizError = '';
+      freshStart();
       current = null;
       enrichAll();
     } catch (e) { toast(e.message); }
@@ -1068,7 +1099,7 @@ $('gear').addEventListener('click', openSettings);
 $('sheet').addEventListener('click', (e) => { if (e.target === $('sheet')) $('sheet').close(); });
 $('sheet').addEventListener('close', () => { window.speechSynthesis?.cancel(); document.querySelectorAll('audio').forEach((a) => a.pause()); if (view === 'quiz') renderModes(); if (view === 'quiz' && !current) nextQuiz(); else render(); });
 document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click', () => show(b.dataset.v)));
-addEventListener('online', enrichAll);
+addEventListener('online', () => { enrichAll(); stockUp(); });
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { hiddenAt = Date.now(); return; }
   resumeQuiz();
@@ -1078,9 +1109,11 @@ document.addEventListener('visibilitychange', () => {
 await load();
 show('write');
 enrichAll();
+// クイズを開く前から用意しておく。新しい版への切り替えが先に済むよう、少し待つ
+setTimeout(stockUp, 4000);
 // 新しい版が届いたら、書きかけや開いている画面がないときだけ切り替える
 const hadWorker = !!navigator.serviceWorker?.controller;
 navigator.serviceWorker?.addEventListener('controllerchange', () => {
-  if (hadWorker && !enriching && !loading && !gathering && !$('sheet').open) location.reload();
+  if (hadWorker && !enriching && !jobs.size && !gathering && !$('sheet').open) location.reload();
 });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(console.warn);
