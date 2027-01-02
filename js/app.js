@@ -8,7 +8,7 @@ import * as wiki from './wiki.js';
 import { drawMap, fitPins, mapCover, project, SPANS } from './map.js';
 import { looks } from './looks.js';
 import { cleanCard, CARD_VERSION } from './card.js';
-import { centuryOf, yearText } from './timeline.js';
+import { chronicle, yearText, LINES } from './timeline.js';
 import { SHELVES, GROUPS, SHELF_VERSION, shelfOf, exactShelf, groupOf } from './shelf.js';
 import { STARTER } from './starter.js';
 import { FORMATS, MIX, formatOf, hasOptions, isPhoto, keyOf } from './formats.js';
@@ -23,7 +23,7 @@ let openCat = null;
 let bookView = 'list'; // 図鑑の見方（list / map / time）
 let mode = MIX; // 選んでいるクイズの形式
 
-const VERSION = 10; // sw.js の番号と揃える
+const VERSION = 11; // sw.js の番号と揃える
 const NONE = '未分類';
 const catOf = (i) => i.cat || NONE;
 const titleOf = (i) => i.title || i.term;
@@ -89,18 +89,46 @@ async function enrichAll() {
         if (!now || now !== sent) continue;
         const o = got.get(n);
         const tries = (now.tries || 0) + 1;
-        if (o) await saveItem({ ...now, title: o.title, cat: now.catFixed ? now.cat : exactShelf(o.cat) || now.cat, sub: o.sub, wiki: o.wiki, sv: SHELF_VERSION, gloss: o.gloss, check: o.check, unsure: o.unsure, ai: 'done' });
+        if (o) await saveItem({ ...now, title: o.title, cat: now.catFixed ? now.cat : exactShelf(o.cat) || now.cat, sub: o.sub, wiki: o.wiki, sv: SHELF_VERSION, tv: TITLE_VERSION, gloss: o.gloss, check: o.check, unsure: o.unsure, ai: 'done' });
         else await saveItem({ ...now, tries, ai: tries >= 3 ? 'skip' : 'todo' });
       }
       render();
     }
     await resortAll();
+    await tidyAll();
     await cardAll();
     status('');
   } catch (e) {
     status(`${e.message} メモは保存されています。`);
   } finally {
     enriching = false;
+  }
+}
+
+// 文のままの見出しを短い語にそろえる。元のメモ（term と note）はそのまま残す
+const TITLE_VERSION = 1;
+async function tidyAll() {
+  for (;;) {
+    const list = items.filter((i) => i.ai === 'done' && (i.tv || 0) < TITLE_VERSION).sort((a, b) => a.created - b.created || a.seq - b.seq);
+    if (!list.length) return;
+    status(`AIが見出しをそろえています（あと${list.length}件）`);
+    const batch = list.slice(0, 25);
+    const got = new Map((await ai.tidy(batch.map((i, n) => ({ n, term: titleOf(i), memo: i.source === 'ai' ? '' : [i.term, i.note].filter(Boolean).join('\n'), cat: i.cat, gloss: i.gloss })))).map((o) => [o.n, o]));
+    for (const [n, sent] of batch.entries()) {
+      const now = items.find((i) => i.id === sent.id);
+      if (!now || now.term !== sent.term || now.note !== sent.note || now.ai !== 'done') continue;
+      const o = got.get(n);
+      const tries = (now.tidyTries || 0) + 1;
+      if (!o) { await saveItem({ ...now, tidyTries: tries, tv: tries >= 3 ? TITLE_VERSION : 0 }); continue; }
+      const title = o.title.trim();
+      const ok = title && title !== titleOf(now) && title.length <= 24 && !title.includes('。');
+      await saveItem({
+        ...now, tv: TITLE_VERSION,
+        // 見出しが変わったら、見どころも作り直す。写真や記事は付いているものを残す
+        ...(ok && { title, gloss: o.gloss || now.gloss, wiki: now.wiki || now.ref || now.noRef ? now.wiki : o.wiki, cv: 0, cardTries: 0 }),
+      });
+    }
+    render();
   }
 }
 
@@ -217,7 +245,7 @@ function renderBook(force = true) {
     box.replaceChildren(
       h('div', { className: 'bar' }, h('h2', { className: 'big' }, openCat, h('small', {}, `${list.length}件`)), btn('棚へ戻る', 'text', () => { openCat = null; bookView = 'list'; renderBook(); scrollTo(0, 0); })),
       viewSwitch(list),
-      ...(bookView === 'map' ? [bigMap(list)] : bookView === 'time' ? [bigTime(list)] : bySub(list)));
+      ...(bookView === 'map' ? mapPage(list) : bookView === 'time' ? [bigTime(list)] : bySub(list)));
     return;
   }
   openCat = null;
@@ -228,7 +256,7 @@ function renderBook(force = true) {
   const total = h('p', { className: 'total' }, h('b', {}, String(items.length)), 'の知識');
   const views = viewSwitch(items);
   if (bookView !== 'list') {
-    box.replaceChildren(total, views, bookView === 'map' ? bigMap(items) : bigTime(items));
+    box.replaceChildren(total, views, ...(bookView === 'map' ? mapPage(items) : [bigTime(items)]));
     return;
   }
   const order = (c) => (SHELVES.includes(c) ? SHELVES.indexOf(c) : 999);
@@ -367,7 +395,48 @@ function renderGather() {
 }
 
 /* ---- 図鑑を地図と年表で見る ---- */
-const withYear = (list) => list.filter((i) => i.card?.year).map((i) => ({ id: i.id, year: i.card.year, name: titleOf(i), what: i.card.yearWhat, cat: catOf(i) }));
+// 見どころを作り直すまでの間は、歴史の棚のものだけを年表に載せる
+const lineOf = (i) => i.card?.line ?? (LINES.includes(catOf(i)) ? catOf(i) : '');
+const withYear = (list) => list.filter((i) => i.card?.year && lineOf(i)).map((i) => ({ id: i.id, year: i.card.year, name: titleOf(i), what: i.card.yearWhat, cat: catOf(i), line: lineOf(i) }));
+// 地図の分け方。大分類のほか、世界遺産と名所は独立させる
+const SITES = '遺跡・世界遺産・名所';
+const placeOf = (i) => (catOf(i) === SITES ? '世界遺産・名所' : groupOf(catOf(i)) || catOf(i));
+let mapKind = '';
+let mapShelf = '';
+let timeLine = '';
+const countBy = (list, key) => list.reduce((m, i) => m.set(key(i), (m.get(key(i)) || 0) + 1), new Map());
+// 横に流せる1段の札。選んだものが見える位置へ寄せる
+function chips(names, count, now, set, cls = '') {
+  const row = h('div', { className: `chips ${cls}`, role: 'group', ariaLabel: '分野' }, names.map((n) => {
+    const b = btn(n || 'すべて', '', () => { set(n); renderBook(); }, { ariaPressed: String(n === now) });
+    b.append(h('small', {}, String(count(n))));
+    return b;
+  }));
+  requestAnimationFrame(() => {
+    const on = row.querySelector('[aria-pressed=true]');
+    if (on) row.scrollLeft = on.offsetLeft - (row.clientWidth - on.offsetWidth) / 2;
+  });
+  return row;
+}
+
+// 分野ごとの地図。一度に見せるのは1つの分野だけ
+function mapPage(list) {
+  const on = list.filter((i) => i.ref?.geo);
+  if (openCat) return [bigMap(on)];
+  const kinds = countBy(on, placeOf);
+  const order = [...GROUPS.flatMap((g) => (g.name === '建築' ? ['世界遺産・名所', '建築'] : [g.name]))];
+  const at = (k) => (order.includes(k) ? order.indexOf(k) : 99);
+  const names = [...kinds.keys()].sort((a, b) => at(a) - at(b));
+  if (!kinds.has(mapKind)) { mapKind = names.includes('地理') ? '地理' : names[0]; mapShelf = ''; }
+  const inKind = on.filter((i) => placeOf(i) === mapKind);
+  const shelves = countBy(inKind, catOf);
+  if (!shelves.has(mapShelf)) mapShelf = '';
+  return [
+    chips(names, (n) => kinds.get(n), mapKind, (n) => { mapKind = n; mapShelf = ''; }),
+    shelves.size > 1 && chips(['', ...shelves.keys()], (n) => (n ? shelves.get(n) : inKind.length), mapShelf, (n) => { mapShelf = n; }, 'sub'),
+    bigMap(inKind.filter((i) => !mapShelf || catOf(i) === mapShelf)),
+  ].filter(Boolean);
+}
 function viewSwitch(list) {
   const n = { map: list.filter((i) => i.ref?.geo).length, time: withYear(list).length };
   if (bookView !== 'list' && !n[bookView]) bookView = 'list';
@@ -421,12 +490,19 @@ function bigMap(list) {
 }
 
 function bigTime(list) {
-  const by = new Map();
-  for (const x of withYear(list).sort((a, b) => a.year - b.year)) by.set(centuryOf(x.year), [...(by.get(centuryOf(x.year)) || []), x]);
-  return h('div', { className: 'bigtime' }, [...by].flatMap(([c, l]) => [h('h3', {}, c), h('ol', { className: 'time' }, l.map((x) => {
+  const all = withYear(list);
+  const n = countBy(all, (x) => x.line);
+  const names = LINES.filter((l) => n.has(l));
+  const line = n.has(timeLine) ? timeLine : names[0];
+  const item = (x) => {
+    if (!x.id) return h('li', { className: 'mark' }, h('span', { className: 'yr' }, yearText(x.year)), h('span', {}, x.name));
     const src = thumbOf(items.find((i) => i.id === x.id));
     return tint(h('li', {}, h('span', { className: 'yr' }, yearText(x.year), x.what && h('small', {}, x.what)), h('button', { type: 'button', className: 'mine', onclick: () => openItem(x.id) }, x.name, src && photo(src, 'mini'))), x.cat);
-  }))]), h('p', { className: 'small' }, '年はAIがまとめたものです。'));
+  };
+  return h('div', { className: 'bigtime' },
+    names.length > 1 && chips(names, (l) => n.get(l), line, (l) => { timeLine = l; }),
+    chronicle(line, all).flatMap((a) => [h('h3', {}, a.name, h('small', {}, a.span)), h('ol', { className: 'time' }, a.list.map(item))]),
+    h('p', { className: 'small' }, `色付きが図鑑の知識${/史/.test(line) ? '、灰色は目印の出来事' : ''}です。年はAIがまとめたものです。`));
 }
 
 // 図鑑の1件に付ける記事。一度取ったものは端末に残す
@@ -523,7 +599,7 @@ function openItem(id) {
   });
   const more = h('div', {}, i.more && aiBox('もっと知る', i.more));
   tint($('sheet'), catOf(i));
-  const mine = i.title && i.title !== i.term ? [i.term, i.note].filter(Boolean).join('\n') : i.note;
+  const mine = i.source !== 'ai' && i.title && i.title !== i.term ? [i.term, i.note].filter(Boolean).join('\n') : i.note;
   sheet(titleOf(i),
     h('p', { className: 'small crumb' }, [catOf(i), i.sub].filter(Boolean).join('・'), i.source === 'ai' ? '・AIが教えてくれた知識' : ''),
     i.gloss && aiBox(i.unsure ? '自信なし。確かめてください' : '説明', i.gloss),

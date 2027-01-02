@@ -54,8 +54,9 @@ function sizeBox(c, title) {
 
 // 年表。図鑑の仲間は押すと開く
 function timeBox(c, title, mine, open) {
-  if (!c.year) return null;
-  const { before, after } = around(c.year, mine);
+  // 年表で語るものだけに付ける。並べるのも同じ流れの知識だけ
+  if (!c.year || !c.line) return null;
+  const { before, after } = around(c.year, mine.filter((x) => x.line === c.line));
   const gap = (y) => (Math.abs(y - c.year) ? `${Math.abs(y - c.year)}年${y < c.year ? '前' : '後'}` : '同じ年');
   const line = (x) => h('li', {}, h('span', { className: 'yr' }, yearText(x.year), h('small', {}, gap(x.year))),
     x.id ? btn(x.name, 'mine', () => open(x.id)) : h('span', {}, x.name));

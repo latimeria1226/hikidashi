@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { cleanCard, sizeRef, sizeText } from '../js/card.js';
-import { around, eraOf, centuryOf, yearText } from '../js/timeline.js';
+import { around, chronicle, eraOf, yearText } from '../js/timeline.js';
 import { toSounds } from '../js/wiki.js';
 
 test('おかしな値を落とす', () => {
@@ -23,7 +23,16 @@ test('年表は前後3件ずつ、自分の知識を優先する', () => {
   assert.deepEqual(ys, [...ys].sort((a, b) => a - b));
   assert.equal(around(-4000, []).before.length, 0);
 });
-test('時代と世紀', () => assert.deepEqual([eraOf(1700), centuryOf(1900), centuryOf(1901), centuryOf(-44), yearText(-44)], ['江戸時代', '19世紀', '20世紀', '紀元前1世紀', '紀元前44年']));
+test('時代', () => assert.deepEqual([eraOf(1700), yearText(-44)], ['江戸時代', '紀元前44年']));
+test('年表は流れを混ぜず、知識のある時代だけを出す', () => {
+  const mine = [{ id: 'a', year: 1853, name: '黒船', line: '日本史' }, { id: 'b', year: 1889, name: '塔', line: '建築・遺産' }, { id: 'c', year: -3000, name: '文明', line: '世界史' }];
+  const j = chronicle('日本史', mine);
+  assert.deepEqual(j.map((x) => x.name), ['江戸時代']);
+  assert.deepEqual(j[0].list.map((x) => x.id || x.year), ['a']);
+  assert.equal(chronicle('世界史', mine)[0].name, '古代');
+  assert.deepEqual(chronicle('建築・遺産', mine)[0].list.map((x) => x.id), ['b']);
+  assert.equal(cleanCard({ line: 'なし' }, '動物').line, '');
+});
 test('発音だけの音を除き、MP3版を使う', () => {
   const p = (title) => ({ title, videoinfo: [{ duration: 9, mime: 'application/ogg', derivatives: [{ type: 'audio/mpeg', src: 'https://upload.wikimedia.org/a.mp3' }] }] });
   assert.deepEqual(toSounds([p('File:Ru-балалайка.ogg'), p('ファイル:Theremin_play.ogg')]).map((s) => s.name), ['Theremin play']);

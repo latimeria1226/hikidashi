@@ -3,6 +3,7 @@ import * as db from './db.js';
 import { SHELVES, SHELF_GUIDE } from './shelf.js';
 import { FORMATS, fit } from './formats.js';
 import { CARD_GUIDE } from './card.js';
+import { LINES } from './timeline.js';
 
 export const MODELS = {
   'claude-haiku-5-5': { label: 'Haiku 5.5（標準・安い）', in: 0.1, out: 0.5 },
@@ -134,11 +135,13 @@ async function askOnce({ task, data, schema, effort, light }, state, arm, signal
 
 export const testKey = () => ask('ok に true を入れて返す。', {}, obj({ ok: bool }), 'low');
 
+const TITLE = '名詞か、名詞で終わる短い句にする。16字以内。本に載っている言い方があればそれを使い、固有名が主役ならその名前を入れる。「〜は〜」「〜する」のような文にしない。例）「空が青いのは光が散らばるから」→「空が青い理由」、「鳥取県は人口が最も少ない」→「人口最少の鳥取県」。ことわざ・慣用句・作品名は、文の形でもそのまま';
+
 export async function enrich(items, subs) {
   const r = await ask(
     `利用者が思いつくまま書いた知識メモを、図鑑として読みやすく整える。分け方も説明の細かさもばらばらなので、元の書き方にとらわれず揃える。入力の items それぞれについて返す。
 - n: 入力と同じ番号
-- title: 見出し。語ならそのまま、文なら内容が分かる20字以内の見出しにする。明らかな誤字は直す
+- title: 見出し。語ならそのまま。文なら直す。${TITLE}。明らかな誤字は直す
 - cat: ${CAT}
   heading は本人が付けた見出しなので、参考にとどめる
 - sub: 棚の中の小分類。「国境・飛地」のように10字以内で、何件もまとめられる広さにする。subs に合うものがあれば同じ表記を使う
@@ -169,6 +172,21 @@ export async function resort(items, subs) {
   return r.items;
 }
 
+// 文のままになっている見出しを、ほかの項目とそろう短い語に直す
+export async function tidy(items) {
+  const r = await ask(
+    `図鑑の見出しをそろえる。入力の items のうち、見出し term が文や長い言い回しになっていて、語が並ぶ図鑑の中で浮くものだけを直す。入力の items それぞれについて返す。
+- n: 入力と同じ番号
+- title: 直す必要がなければ空文字。多くはそのままでよい。直すときは、${TITLE}
+- gloss: title を直したときだけ、新しい見出しに合わせて説明を書き直す。直さなければ空文字。元の term・memo・gloss にある情報は落とさない。${GLOSS}
+- wiki: title を直したときだけ。直さなければ空文字。${WIKI}`,
+    { items },
+    obj({ items: arr(obj({ n: int, title: str, gloss: str, wiki: str })) }),
+    'low',
+  );
+  return r.items;
+}
+
 // 分野ごとの見せ方（年表、地図、大きさ比べなど）に使う短いデータ
 export async function makeCards(items) {
   const r = await ask(
@@ -177,7 +195,7 @@ export async function makeCards(items) {
 ${CARD_GUIDE}`,
     { items },
     obj({ items: arr(obj({
-      n: int, facts: arr(obj({ k: str, v: str })), year: int, yearWhat: str, codes: arr(str), codesWhat: str,
+      n: int, facts: arr(obj({ k: str, v: str })), year: int, yearWhat: str, line: { type: 'string', enum: [...LINES, 'なし'] }, codes: arr(str), codesWhat: str,
       sizeCm: { type: 'number' }, sizeWhat: str, reading: str, example: str,
     })) }),
     'low',
