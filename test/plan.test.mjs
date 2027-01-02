@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildPlan, pickCats, pickRecall } from '../js/plan.js';
-import { groupOf } from '../js/shelf.js';
+import { buildPlan, pickCats, pickRecall, HINTS } from '../js/plan.js';
+import { groupOf, SHELVES } from '../js/shelf.js';
 import { FORMATS } from '../js/formats.js';
 
 const items = Array.from({ length: 40 }, (_, i) => ({ id: `${i}`, term: `語${i}`, note: '説明', gloss: '', cat: '国・国境・都市', created: 0 }));
@@ -22,11 +22,25 @@ test('続けて遊ぶと、どの大分類も回ってきて、歴史は日本�
   const log = [];
   while (log.length < 120) log.push(...pickCats(3, log.slice(-40)));
   const g = Object.groupBy(log, groupOf);
-  assert.equal(Object.keys(g).length, 13);
+  assert.equal(Object.keys(g).length, 14);
+  assert.ok(g['企業・ブランド'].length >= 6, `${g['企業・ブランド'].length}`);
   assert.ok(g['歴史'].length >= 12 && g['歴史'].length <= 24, `${g['歴史'].length}`);
   const jp = log.filter((c) => c === '日本史').length;
   const w = log.filter((c) => c === '世界史').length;
   assert.ok(Math.abs(jp - w) <= 5, `${jp}/${w}`);
+});
+test('切り口は実在する棚に付き、歴史の時代や地域も企業の切り口もひと通り回る', () => {
+  for (const c of Object.keys(HINTS)) assert.ok(SHELVES.includes(c), c);
+  const log = [];
+  while (log.length < 600) {
+    const used = log.filter((x) => x.hint).slice(-80).map((x) => `${x.cat}/${x.hint}`);
+    log.push(...buildPlan([], { size: 4, recent: log.slice(-40).map((x) => x.cat), fmts: log.slice(-40).map((x) => x.fmt), hints: used }));
+  }
+  for (const c of ['日本史', '企業・ブランド']) {
+    const seen = log.filter((x) => x.cat === c && x.hint).map((x) => x.hint);
+    assert.equal(new Set(seen).size, HINTS[c].length, c);
+    assert.equal(new Set(seen.slice(0, 6)).size, 6, `${c} の切り口が続けて重なる`);
+  }
 });
 test('昔の分野名の履歴も数える', () => {
   let n = 0;

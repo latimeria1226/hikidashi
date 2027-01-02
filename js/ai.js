@@ -1,6 +1,6 @@
 import Anthropic from '../vendor/anthropic.js';
 import * as db from './db.js';
-import { SHELVES, SHELF_GUIDE } from './shelf.js';
+import { SHELVES, SHELF_GUIDE, shelfWhat } from './shelf.js';
 import { FORMATS, fit } from './formats.js';
 import { CARD_GUIDE } from './card.js';
 import { LINES } from './timeline.js';
@@ -209,25 +209,30 @@ ${CARD_GUIDE}`,
 }
 
 // 早く出せるよう、呼ぶ側で1問ずつに分けて同時に頼む
-export async function makeQuiz(data, signal, state = {}) {
+// calm は、手元に問題が残っていて急がないとき。そのぶんよく考えさせる
+export async function makeQuiz(data, signal, state = {}, calm = false) {
   const open = data.plan.some((p) => !p.cat);
   const r = await ask(
     `知識を広げるのが好きな人のために、クイズを作る。勉強ではなく、気が向いたときに楽しむもの。
 plan の各要素につき1問を、同じ順で作る。
-- kind "new": cat の分野から出す。hint があれば、その地域や時代から選ぶ。本人がまだ知らなさそうで、知ったら人に話したくなる知識を出す。knownTerms は既に知っている語なので答えにしない。好みとレベルの手がかりにだけ使う
+- kind "new": cat の分野から出す。hint があれば、その地域・時代・切り口から選ぶ。本人がまだ知らなさそうで、知ったら人に話したくなる知識を出す。knownTerms は既に知っている語なので答えにしない。好みとレベルの手がかりにだけ使う
 - kind "recall": item のメモの内容を思い出せるように問う
 - kind "link": knownTerms のうち別々の2つを、確かな事実でつなぐ問題。自然なつながりがなければ kind を "new" にして作る
 plan の fmt が形式。同じ形式で返す:
 ${[...new Set(data.plan.map((p) => p.fmt))].map((id) => `- ${id}：${FORMATS.find((f) => f.id === id).guide}`).join('\n')}
 問題の質:
-- クイズ番組の中級から上級くらい。学校で必ず習う基礎や、誰でも知っている定番は避ける
+- 書く前に題材をいくつか思い浮かべ、いちばん「へえ」と言えるものを選ぶ。最初に浮かぶ有名な題材は、ほかでも何度も出ているので避ける
+- クイズ番組の中級から上級くらい。学校で必ず習う基礎や、誰でも知っている定番は避ける。答えは、聞けば分かる・見たことがあるものか、覚えて使いたくなるものにし、専門家しか使わない語は避ける
+- 問題文だけで考える手がかりがあるようにする。「〜を何という？」と定義を裏返しただけの問いより、意外な事実や場面から入る問いにする
+  悪い例）「任天堂の創業年は？」 良い例）「今はゲームで知られる任天堂が、1889年の創業時に作っていた遊び道具は？」（答え：花札）
 - 細かい年号や数字を当てさせるより、意外性、由来、仕組み、「あれに名前があったのか」という発見を選ぶ
 - 答えは必ず一つに決まるようにする。問題文に答えを含めない
 - 芸能やスポーツは、記録、歴史、用語、名作など変わりにくい話題にする
 - asked の答えと同じものは出さない。liked に近い方向を増やし、disliked に近いものは避ける
 - request は本人からの要望なので尊重する
 出力:
-- cat: ${open ? `問題の内容に合う${CAT}` : 'plan の cat をそのまま使う'}
+- fact: 問題の核にする、確かな事実を一文で。これに自信が持てなければ別の題材にする
+- cat: ${open ? `問題の内容に合う${CAT}` : `plan の cat をそのまま使う。範囲は${[...new Set(data.plan.map((p) => `「${p.cat}」＝${shelfWhat(p.cat) || p.cat}`))].join('、')}`}
 - q: 問題文。a: 答え。explain: 答えの背景が面白く伝わる120字程度の解説
 - term: 知識集に載せる見出し語。通常は答えそのもの
 - gloss: 知識集に載せる、term の説明。${GLOSS}。問題文を読んでいない人にも分かるようにする
@@ -237,34 +242,36 @@ ${[...new Set(data.plan.map((p) => p.fmt))].map((id) => `- ${id}：${FORMATS.fin
       questions: arr(obj({
         fmt: { type: 'string', enum: FORMATS.map((f) => f.id) },
         kind: { type: 'string', enum: ['new', 'recall', 'link'] },
-        cat: shelf, q: str, a: str, options: arr(str), explain: str, term: str, gloss: str, wiki: str,
+        fact: str, cat: shelf, q: str, a: str, options: arr(str), explain: str, term: str, gloss: str, wiki: str,
       })),
     }),
-    'low', { label: '問題作り', signal, state, quick: true },
+    calm ? 'medium' : 'low', { label: '問題作り', signal, state, quick: !calm },
   );
-  const qs = r.questions.map((x, planIndex) => fit({ ...x, planIndex })).filter(Boolean);
+  const qs = r.questions.map((x, planIndex) => fit({ ...x, fact: undefined, planIndex })).filter(Boolean);
   if (!qs.length) throw new AIError('問題を作れませんでした。もう一度お試しください。');
   return qs;
 }
 
 // 作った本人の思い込みを減らすため、別の呼び出しで事実確認する
-export async function checkQuiz(qs, signal, state = {}) {
+export async function checkQuiz(qs, signal, state = {}, calm = false) {
   let v;
   try {
     v = await ask(
     `クイズの校閲者として、一問ずつ事実を独立に確かめる。
 答えや解説に誤りがある、答えが複数ありえる、問題文に答えが含まれている、確信が持てない、のいずれかなら ok を false にする。n は入力の番号。
+fun は、雑学好きの大人にとっての面白さを1から5で付ける。1＝誰でも知っている、または当てても嬉しくない。2＝教科書や辞書の確認のよう。3＝ふつうに楽しめる。5＝人に話したくなる。甘くしない。
 fmt ごとに見る点：choice・photo は options のうち正解が一つだけか。tf は q の真偽と a が合っているか。odd は残り3つの共通点が事実で、別の答えがありえないか。order は options の並びが q の基準どおりか。hints は options がすべて a に当てはまるか。kanji は a が q の正しい読みか。`,
     { questions: qs.map(({ fmt, q, a, options, explain, gloss }, n) => ({ n, fmt, q, a, options, explain, gloss })) },
-    obj({ results: arr(obj({ n: int, ok: bool })) }),
-    'low', { label: '事実確認', signal, state, quick: true },
+    obj({ results: arr(obj({ n: int, ok: bool, fun: int })) }),
+    calm ? 'medium' : 'low', { label: '事実確認', signal, state, quick: !calm },
     );
   } catch (e) {
     // 確認だけが間に合わないときは、その旨を付けて出す
     if (signal?.aborted || !(e instanceof SlowError)) throw e;
     v = { results: qs.map((_, n) => ({ n, ok: true })), skipped: true };
   }
-  const ok = new Set(v.results.filter((x) => x.ok).map((x) => x.n));
+  // つまらない問題も落とす。本人のメモの復習は、面白さでは落とさない
+  const ok = new Set(v.results.filter((x) => x.ok && (qs[x.n]?.kind === 'recall' || !(x.fun <= 2))).map((x) => x.n));
   return qs.map((x, n) => ({ ...x, unchecked: !!v.skipped, ok: ok.has(n) })).filter((x) => x.ok).map(({ ok: _, ...x }) => x);
 }
 

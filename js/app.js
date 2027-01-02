@@ -23,7 +23,7 @@ let openCat = null;
 let bookView = 'list'; // 図鑑の見方（list / map / time）
 let mode = MIX; // 選んでいるクイズの形式
 
-const VERSION = 14; // sw.js の番号と揃える
+const VERSION = 15; // sw.js の番号と揃える
 const NONE = '未分類';
 const catOf = (i) => i.cat || NONE;
 const titleOf = (i) => i.title || i.term;
@@ -200,7 +200,7 @@ function renderWrite() {
 }
 
 // 大分類ごとの色。自分で作った分野は名前から決める
-const HUES = { 歴史: 28, 地理: 182, 生きもの: 152, 建築: 48, 'からだ・医学': 10, '宇宙・地球': 280, '科学・技術': 258, 言葉: 335, '思想・心': 305, 社会: 232, '文化・芸術': 355, スポーツ: 38, 暮らし: 205 };
+const HUES = { 歴史: 28, 地理: 182, 生きもの: 152, 建築: 48, 'からだ・医学': 10, '宇宙・地球': 280, '科学・技術': 258, 言葉: 335, '思想・心': 305, '企業・ブランド': 215, 社会: 232, '文化・芸術': 355, スポーツ: 38, 暮らし: 205 };
 const tint = (el, cat) => { el.style.setProperty('--h', HUES[groupOf(cat)] ?? hue(cat || NONE)); return el; };
 // 表紙。選んだものがあればそれ、なければ記事の代表写真
 const thumbOf = (i) => i.cover || i.ref?.photo || i.ref?.figs?.[0]?.src || '';
@@ -694,7 +694,8 @@ const queuePhoto = (q) => (photoTurn = photoTurn.then(() => withPhoto(q)));
 /* 1問を1件の仕事として同時に頼み、できたものから出す。手元が減る前に次を頼んでおく */
 const KEEP = 5; // 手元がこの数以下になったら
 const ORDER = 4; // この数だけ頼む
-const GIVE_UP = 4; // 続けてこの数だめなら、いったん止める
+const GIVE_UP = 8; // だめだった点数がここまで続いたら、いったん止める（不調は2点、問題の不採用は1点）
+class Reject extends Error {}
 const jobs = new Set();
 const tried = new Set();
 let dry = 0;
@@ -708,24 +709,26 @@ async function stockUp() {
   const live = [...quiz, ...jobs];
   const recent = live.filter((q) => q.kind !== 'recall').slice(-40).map((q) => q.cat);
   const fmts = live.slice(-40).map((q) => formatOf(q).id);
+  const hints = live.filter((q) => q.hint).slice(-80).map((q) => `${q.cat}/${q.hint}`);
   if (mine <= 2 && waiting().length + mine <= KEEP) {
-    buildPlan(items, { recent, fmts, mode, size: ORDER }).forEach(startJob);
+    buildPlan(items, { recent, fmts, hints, mode, size: ORDER }).forEach(startJob);
     return;
   }
   // 手が空いていたら、形式を切り替えてもすぐ出せるよう、まだない形式を1問ずつ用意する
   if (jobs.size || ((await db.getKV('model')) || ai.DEFAULT_MODEL) !== ai.DEFAULT_MODEL || jobs.size) return;
   FORMATS.filter((f) => !tried.has(f.id) && !quiz.some((q) => q.state === 'wait' && formatOf(q).id === f.id)).slice(0, 3).forEach((f) => {
     tried.add(f.id);
-    buildPlan([], { recent, fmts, mode: f.id, size: 1 }).forEach(startJob);
+    buildPlan([], { recent, fmts, hints, mode: f.id, size: 1 }).forEach(startJob);
   });
 }
 
 async function startJob(plan) {
-  const job = { fmt: plan.fmt, cat: plan.cat, kind: plan.kind, at: Date.now(), ctl: new AbortController(), state: {} };
+  const job = { fmt: plan.fmt, cat: plan.cat, kind: plan.kind, hint: plan.hint, at: Date.now(), ctl: new AbortController(), state: {} };
   jobs.add(job);
   const { signal } = job.ctl;
   try {
     const { id, ...p } = plan;
+    const calm = waiting().length >= 3;
     const rated = (r) => quiz.filter((q) => q.rate === r).slice(-15).map((q) => q.q);
     const [made] = await ai.makeQuiz({
       request: (await db.getKV('wish')) || '',
@@ -734,18 +737,18 @@ async function startJob(plan) {
       asked: quiz.slice(-80).map((q) => (keyOf(q) === q.a ? q.a : q.term || q.q)),
       liked: rated('good'),
       disliked: rated('bad'),
-    }, signal, job.state);
+    }, signal, job.state, calm);
     const again = () => made.kind !== 'recall' && quiz.some((q) => keyOf(q) === keyOf(made));
-    const none = () => { throw new Error('良い問題が残りませんでした。もう一度お試しください。'); };
+    const none = () => { throw new Reject('良い問題が残りませんでした。もう一度お試しください。'); };
     // 頼んだ形式と違うものを受け取ると、その形式が足りないまま頼み続けてしまう
     if (made.fmt !== plan.fmt || again()) none();
-    const [[ok], pic] = await Promise.all([ai.checkQuiz([made], signal, job.state), isPhoto(made) ? queuePhoto(made) : made]);
+    const [[ok], pic] = await Promise.all([ai.checkQuiz([made], signal, job.state, calm), isPhoto(made) ? queuePhoto(made) : made]);
     if (signal.aborted) throw new Error('中断しました。');
     if (!ok || !pic || again()) none();
     const { planIndex, ...x } = { ...pic, unchecked: ok.unchecked };
     const q = {
       ...x, show: x.fmt === 'tf' ? x.options : x.options.length && x.fmt !== 'hints' ? mixUp(x.options) : undefined,
-      cat: exactShelf(x.cat) || plan.cat || '', id: crypto.randomUUID(), at: Date.now(), state: 'wait', itemId: x.kind === 'recall' ? id : undefined,
+      cat: exactShelf(x.cat) || plan.cat || '', hint: plan.hint, id: crypto.randomUUID(), at: Date.now(), state: 'wait', itemId: x.kind === 'recall' ? id : undefined,
     };
     quiz.push(q);
     dry = 0;
@@ -753,7 +756,7 @@ async function startJob(plan) {
   } catch (e) {
     if (!signal.aborted) {
       console.warn(e);
-      dry++;
+      dry += e instanceof Reject ? 1 : 2;
       lastError = e?.message || '問題を用意できませんでした。もう一度お試しください。';
     }
   }
