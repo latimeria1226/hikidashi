@@ -16,6 +16,7 @@
   "type": "module",
   "devDependencies": {
     "@anthropic-ai/sdk": "^1.25.0",
-    "esbuild": "^0.28.2"
+    "esbuild": "^0.28.2",
+    "world-atlas": "^2.0.2"
   }
 }

@@ -124,6 +124,16 @@ background:light-dark(oklch(.88 .07 var(--h)),oklch(.36 .075 var(--h)));color:li
 figure{margin:0;flex:0 0 86%;scroll-snap-align:center}
 figure:only-child{flex-basis:100%}
 figure img{display:block;width:100%;height:230px;object-fit:contain;background:#fff;border-radius:12px;border:1px solid var(--line)}
+/* タップで表紙に選べる写真と地図 */
+.pick{position:relative;display:block;width:100%;padding:0;border-radius:12px}
+.badge{position:absolute;left:10px;top:10px;padding:3px 12px;border-radius:20px;font-size:13px;font-weight:700;background:#14161b;color:#fff;opacity:0;transform:scale(.8);transition:opacity .15s,transform .15s}
+.pick[aria-pressed=true]{box-shadow:0 0 0 3px var(--act)}
+.pick[aria-pressed=true] .badge{opacity:1;transform:none}
+.figs .pick{margin-top:3px}
+.map canvas{display:block;width:100%;height:auto;aspect-ratio:3/2;border-radius:12px}
+.map b{display:block;font-size:17px;margin-bottom:10px}
+.quiet:disabled{opacity:.4}
+.q+div .map{--h:250}
 figcaption{font-size:14px;line-height:1.55;color:var(--sub);margin-top:7px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:4;overflow:hidden}
 .link{color:inherit;font-weight:600;text-underline-offset:4px}
 a.quiet{display:grid;place-items:center;min-height:46px;border-radius:14px;padding:8px 14px;color:inherit;text-decoration:none}
@@ -143,6 +153,7 @@ label>*{margin-top:5px;color:var(--ink)}
 .box input,.box textarea,.box select{background:var(--bg)}
 .warn{box-shadow:inset 0 0 0 2px oklch(.68 .16 60)}
 .acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}.acts>*{flex:1 1 140px}
+.acts.three{flex-wrap:nowrap}.acts.three>*{flex:1 1 0;padding-inline:4px;font-size:14px}
 .small{font-size:14px;color:var(--sub);margin:6px 0 0}
 #toast{position:fixed;left:16px;right:16px;bottom:calc(var(--safe-b) + 92px);z-index:9;max-width:440px;margin:auto;background:#14161b;color:#fff;box-shadow:0 0 0 1px #ffffff29;border-radius:16px;padding:13px 18px;text-align:center;opacity:0;transform:translateY(8px);pointer-events:none;transition:opacity .2s,transform .2s}
 #toast.on{opacity:1;transform:none}

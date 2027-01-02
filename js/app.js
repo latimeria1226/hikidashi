@@ -4,6 +4,7 @@ import { parseMemo } from './parse.js';
 import { buildPlan, pickRecall, shuffle } from './plan.js';
 import { readText } from './file.js';
 import * as wiki from './wiki.js';
+import { drawMap, mapCover, SPANS } from './map.js';
 import { SHELVES, GROUPS, SHELF_VERSION, shelfOf, exactShelf, groupOf } from './shelf.js';
 import { STARTER } from './starter.js';
 import { FORMATS, MIX, formatOf, hasOptions, isPhoto, keyOf } from './formats.js';
@@ -28,7 +29,7 @@ let view = 'write';
 let openCat = null;
 let mode = MIX; // 選んでいるクイズの形式
 
-const VERSION = 7; // sw.js の番号と揃える
+const VERSION = 8; // sw.js の番号と揃える
 const NONE = '未分類';
 const catOf = (i) => i.cat || NONE;
 const titleOf = (i) => i.title || i.term;
@@ -159,7 +160,14 @@ function renderWrite() {
 // 大分類ごとの色。自分で作った分野は名前から決める
 const HUES = { 歴史: 28, 地理: 182, 生きもの: 152, 建築: 48, 'からだ・医学': 10, '宇宙・地球': 280, '科学・技術': 258, 言葉: 335, '思想・心': 305, 社会: 232, '文化・芸術': 355, スポーツ: 38, 暮らし: 205 };
 const tint = (el, cat) => { el.style.setProperty('--h', HUES[groupOf(cat)] ?? hue(cat || NONE)); return el; };
-const thumbOf = (i) => i.ref?.photo || i.ref?.figs?.[0]?.src || '';
+// 表紙。選んだものがあればそれ、なければ記事の代表写真
+const thumbOf = (i) => i.cover || i.ref?.photo || i.ref?.figs?.[0]?.src || '';
+// 地理のものは、場所が分かるように地図を最初の表紙にする
+async function withMapCover(i) {
+  if (i.cover || i.coverOf || !i.ref?.geo || groupOf(catOf(i)) !== '地理') return i;
+  const cover = await mapCover(i.ref.geo, SPANS[1]).catch(() => '');
+  return cover ? { ...i, cover, coverOf: 'map', coverAuto: true } : i;
+}
 const photo = (src, cls) => h('img', { src, alt: '', className: cls, loading: 'lazy', referrerPolicy: 'no-referrer', onerror: (e) => e.target.remove() });
 
 function hue(s) {
@@ -208,7 +216,8 @@ function renderBook() {
     const list = cats.filter(([c]) => section(c) === name);
     const big = list.length % 2 ? list.reduce((a, b) => (b[1].length > a[1].length ? b : a))[0] : '';
     return h('div', { className: 'chest' }, list.map(([c, l]) => {
-      const src = l.map((i) => i.ref?.photo || i.ref?.figs?.find((f) => f.lead && /\.jpe?g/i.test(f.src))?.src).find(Boolean);
+      const src = l.find((i) => i.cover && !i.coverAuto)?.cover
+        || l.map((i) => i.ref?.photo || i.ref?.figs?.find((f) => f.lead && /\.jpe?g/i.test(f.src))?.src).find(Boolean) || l.find((i) => i.cover)?.cover;
       const b = btn('', `drawer${c === big ? ' wide' : ''}${src ? ' pic' : ''}`, () => { openCat = c; renderBook(); scrollTo(0, 0); });
       b.append(...[src && photo(src, ''), h('b', {}, c.replaceAll(/[/・]/g, '$&\u200b')), h('span', {}, String(l.length), h('small', {}, '件'))].filter(Boolean));
       return tint(b, c);
@@ -228,17 +237,47 @@ function sheet(...kids) {
 
 /* ---- 記事と写真・図 ---- */
 const link = (label, href, cls = 'link') => h('a', { href, target: '_blank', rel: 'noopener noreferrer', className: cls }, label);
-// 図は1枚を大きく、残りは横に並べる。出典へ飛べるようにする
-function figure(f) {
-  const fig = h('figure', {}, link(h('img', { src: f.src, alt: f.caption || '記事の写真', loading: 'lazy', referrerPolicy: 'no-referrer', onerror: () => fig.remove() }), f.page, ''),
-    f.caption && h('figcaption', {}, f.caption));
+// 図は1枚を大きく、残りは横に並べる。pick があれば、タップで表紙に選べる
+const badge = () => h('span', { className: 'badge' }, '表紙');
+function figure(f, pick) {
+  const img = h('img', { src: f.src, alt: f.caption || '記事の写真', loading: 'lazy', referrerPolicy: 'no-referrer', onerror: () => fig.remove() });
+  const b = pick && btn('', 'pick', () => pick(f.src, f.src));
+  if (b) { b.dataset.key = f.src; b.append(img, badge()); }
+  const fig = h('figure', {}, b || link(img, f.page, ''),
+    h('figcaption', {}, f.caption, pick ? [f.caption ? '　' : '', link('出典', f.page)] : ''));
   return fig;
 }
-function articleBox(ref, ...more) {
+function articleBox(ref, pick) {
   return h('div', { className: 'box wiki' }, h('span', { className: 'meta' }, 'Wikipedia'), h('b', {}, ref.title),
-    ref.figs.length > 0 && h('div', { className: 'figs' }, ref.figs.map(figure)),
+    ref.figs.length > 0 && h('div', { className: 'figs' }, ref.figs.map((f) => figure(f, pick))),
     ref.text && h('p', {}, ref.text),
-    h('p', { className: 'small' }, link('記事を読む', wiki.pageURL(ref.title)), '　文：CC BY-SA 4.0。写真は押すと出典が開きます。'), ...more);
+    h('p', { className: 'small' }, link('記事を読む', wiki.pageURL(ref.title)), `　文：CC BY-SA 4.0${pick ? '' : '。写真は押すと出典が開きます'}`));
+}
+// 場所の地図
+function mapBox(geo, pick) {
+  const c = h('canvas', { width: 1080, height: 720 });
+  const where = h('b', {}, '地図');
+  let at = 1;
+  const wide = btn('広く見る', 'quiet', () => go(-1));
+  const near = btn('近くを見る', 'quiet', () => go(1));
+  const go = async (d) => {
+    at += d;
+    wide.disabled = at === 0;
+    near.disabled = at === SPANS.length - 1;
+    try {
+      const name = await drawMap(c, geo, SPANS[at]);
+      where.textContent = name ? `場所：${name}` : '場所';
+      c.setAttribute('role', 'img');
+      c.setAttribute('aria-label', `${name || '海上'}にある場所の地図`);
+    } catch { box.remove(); }
+  };
+  const view = pick ? btn('', 'pick', async () => pick('map', await mapCover(geo, SPANS[at]))) : h('div', {});
+  if (pick) view.dataset.key = 'map';
+  view.append(c, pick ? badge() : '');
+  const box = h('div', { className: 'box map' }, where, view,
+    h('div', { className: 'acts three' }, wide, near, link('地図アプリ', `https://www.google.com/maps/search/?api=1&query=${geo.lat},${geo.lon}`, 'quiet')));
+  go(0);
+  return box;
 }
 const searchLinks = (word) => h('div', { className: 'acts' },
   link('図や写真を探す', `https://www.google.com/search?udm=2&q=${encodeURIComponent(word)}`, 'quiet'),
@@ -255,36 +294,61 @@ function itemArticle(id) {
       const list = await wiki.candidates(word);
       box.replaceChildren(h('div', { className: 'box' }, h('b', {}, list.length ? 'どの記事を載せますか' : '合いそうな記事がありませんでした'),
         h('div', { className: 'acts' }, list.map((t) => btn(t, 'quiet', () => load(t, true))),
-          btn('載せない', 'text', async () => { await saveItem({ ...get(), ref: null, wiki: '', noRef: true }); draw(); }))), searchLinks(word));
+          btn('載せない', 'text', async () => { await saveItem({ ...get(), ref: null, wiki: '', noRef: true, cover: '', coverOf: '', coverAuto: false }); draw(); }))), searchLinks(word));
     } catch { draw('記事を探せませんでした。通信状況を確認してください。'); }
+  };
+  // タップしたものを表紙にする。もう一度タップすると元に戻る
+  const mark = () => {
+    const i = get();
+    const key = i.coverOf || (i.ref?.figs.find((f) => f.lead) || i.ref?.figs[0])?.src;
+    box.querySelectorAll('.pick').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.key === key)));
+  };
+  const pick = async (key, src) => {
+    const i = get();
+    const off = i.coverOf === key && !i.coverAuto;
+    await saveItem({ ...i, cover: off ? '' : src, coverOf: off ? '' : key, coverAuto: false });
+    mark();
+    toast(off ? '表紙を元に戻しました' : '表紙にしました');
   };
   const draw = (msg) => {
     const i = get();
     if (!i) return;
     const change = btn(i.ref ? '別の記事にする' : '記事を探して載せる', 'text', choose);
-    box.replaceChildren(...[i.ref && articleBox(i.ref), msg && h('p', { className: 'small' }, msg), searchLinks(titleOf(i)), change].filter(Boolean));
+    box.replaceChildren(...[i.ref?.geo && mapBox(i.ref.geo, pick), i.ref && articleBox(i.ref, pick),
+      i.ref && (i.ref.geo || i.ref.figs.length > 0) && h('p', { className: 'small' }, '写真や地図をタップすると、一覧の表紙になります。'), msg && h('p', { className: 'small' }, msg), searchLinks(titleOf(i)), change].filter(Boolean));
+    mark();
   };
-  const load = async (title, chosen) => {
-    box.replaceChildren(h('p', { className: 'small' }, '写真と記事を読み込んでいます…'));
+  const load = async (title, chosen, quietly) => {
+    if (!quietly) box.replaceChildren(h('p', { className: 'small' }, '写真と記事を読み込んでいます…'));
     try {
       const ref = await wiki.article(title);
       const now = get();
       // 待っている間に書き直されていたら付けない
-      if (now && ref && (chosen || now.wiki === title)) await saveItem({ ...now, ref, wiki: ref.title, noRef: false });
+      if (now && ref && (chosen || now.wiki === title)) {
+        const next = { ...now, ref, wiki: ref.title, noRef: false, ...(chosen ? { cover: '', coverOf: '', coverAuto: false } : {}) };
+        await saveItem(next);
+        const covered = await withMapCover(next);
+        // 地図を描く間に書き換わっていたら、上書きしない
+        if (covered !== next && get() === next) await saveItem(covered);
+      } else if (quietly) return;
       else if (now && !ref) await saveItem({ ...now, wiki: '' });
       draw(chosen && !ref ? 'この記事は載せられませんでした。' : '');
-    } catch { draw('写真と記事を読み込めませんでした。通信状況を確認してください。'); }
+    } catch { if (!quietly) draw('写真と記事を読み込めませんでした。通信状況を確認してください。'); }
   };
   const i = get();
   if (!i.ref && i.wiki && !i.noRef && navigator.onLine) load(i.wiki);
-  else draw();
+  else {
+    draw();
+    // 前に取った記事に地図の情報がなければ、静かに取り直す
+    if (i.ref && (i.ref.v || 1) < wiki.REF_VERSION && navigator.onLine) load(i.ref.title, false, true);
+  }
   return box;
 }
 
 // クイズの答えに付ける記事
 function quizArticle(q) {
   const box = h('div');
-  const put = () => q.ref && box.replaceChildren(articleBox(q.ref));
+  const put = () => q.ref && box.replaceChildren(...[q.ref.geo && mapBox(q.ref.geo), articleBox(q.ref)].filter(Boolean));
   if (q.ref) put();
   else if (q.wiki && navigator.onLine) wiki.article(q.wiki).then((ref) => { q.ref = ref; if (!ref) q.wiki = ''; put(); }).catch(() => {});
   return box;
@@ -362,7 +426,7 @@ function editItem(id) {
       const newCat = cat.value.trim();
       const next = { ...now, catFixed: newCat ? now.catFixed || newCat !== now.cat : false, term: t, note: note.value.trim(), cat: newCat };
       // 内容が変わったら、AIの解説は作り直す
-      if (changed || !next.cat) Object.assign(next, { ai: 'todo', tries: 0 }, changed && { title: '', gloss: '', check: '', more: '', unsure: false, wiki: '', ref: null, noRef: false, from: undefined });
+      if (changed || !next.cat) Object.assign(next, { ai: 'todo', tries: 0 }, changed && { title: '', gloss: '', check: '', more: '', unsure: false, wiki: '', ref: null, cover: '', coverOf: '', coverAuto: false, noRef: false, from: undefined });
       await saveItem(next);
       render();
       openItem(id);
@@ -636,6 +700,8 @@ function renderQuiz() {
             from: { q: isPhoto(q) ? `（写真を見て）${q.q}` : q.q, a: q.a }, sv: q.gloss ? SHELF_VERSION : 1, source: 'ai', ai: 'done' });
           q.keptId = it.id;
           await saveItem(it);
+          const covered = await withMapCover(it);
+          if (covered !== it && items.includes(it)) await saveItem(covered);
           render();
           if (it.sv < SHELF_VERSION) enrichAll();
         }, { disabled: kept }),

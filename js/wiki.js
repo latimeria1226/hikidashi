@@ -8,7 +8,7 @@ async function getJSON(url) {
   if (!r.ok) throw new Error(`Wikipedia ${r.status}`);
   return r.json();
 }
-const query = (p) => getJSON(`${HOST}/w/api.php?${new URLSearchParams({ origin: '*', format: 'json', formatversion: 2, action: 'query', ...p })}`);
+const query = (p, host = HOST) => getJSON(`${host}/w/api.php?${new URLSearchParams({ origin: '*', format: 'json', formatversion: 2, action: 'query', ...p })}`);
 export const pageURL = (title, host = HOST) => `${host}/wiki/${encodeURIComponent(title.replaceAll(' ', '_'))}`;
 
 // 記事の飾り（旗、地図の印、案内用の絵）は図として役に立たない
@@ -26,7 +26,7 @@ export function toFigures(items = [], host = HOST) {
     .filter((f) => /^https:\/\/[a-z]+\.wikimedia\.org\//.test(f.src))
     // 先頭の写真、説明の付いた図、説明のない図の順
     .sort((a, b) => b.lead - a.lead || !!b.caption - !!a.caption)
-    .slice(0, 6);
+    .slice(0, 10);
 }
 
 // 混雑などで取れなかったときは、図なしと決めつけずに失敗として扱う（次に開いたときに取り直す）
@@ -36,17 +36,27 @@ const figures = async (title, host) => toFigures(
 // 記事の代表写真。クイズに使うので、地図や図表（svg・png）は除く
 const photoFrom = (p) => (/\.jpe?g$/i.test(p.pageimage || '') && /^https:\/\/[a-z]+\.wikimedia\.org\//.test(p.thumbnail?.source) ? p.thumbnail.source : '');
 
+export const REF_VERSION = 2; // 記事から取る内容を増やしたら上げる。次に開いたときに取り直す
+// 場所の座標。月や火星のものは除く
+export function geoFrom(p) {
+  const c = (p?.coordinates || []).find((x) => (x.globe || 'earth') === 'earth' && Number.isFinite(x.lat) && Number.isFinite(x.lon));
+  return c ? { lat: c.lat, lon: c.lon } : null;
+}
+
 // 記事名がはっきり一致したときだけ返す。なければ null
 export async function article(title) {
-  const d = await query({ titles: title, redirects: 1, prop: 'extracts|pageprops|langlinks|pageimages', piprop: 'thumbnail|name', pithumbsize: 960, lllang: 'en', exintro: 1, explaintext: 1, ppprop: 'disambiguation' });
+  const d = await query({ titles: title, redirects: 1, prop: 'extracts|pageprops|langlinks|pageimages|coordinates', coprop: 'globe', piprop: 'thumbnail|name', pithumbsize: 960, lllang: 'en', exintro: 1, explaintext: 1, ppprop: 'disambiguation' });
   const p = d?.query?.pages?.[0];
   if (!p || p.missing || p.invalid || p.pageprops?.disambiguation !== undefined) return null;
   let figs = await figures(p.title, HOST);
   const en = p.langlinks?.[0]?.title;
   // 日本語版に図がなければ、英語版の図を借りる
   if (!figs.length && en) figs = (await figures(en, EN)).map((f) => ({ ...f, caption: `英語版の図${f.caption ? `：${f.caption}` : ''}` }));
+  // 座標も、日本語版になければ英語版で補う（月や火星の座標があるものは地球の場所ではない）
+  let geo = geoFrom(p);
+  if (!geo && en && !p.coordinates) geo = geoFrom((await query({ titles: en, redirects: 1, prop: 'coordinates', coprop: 'globe' }, EN))?.query?.pages?.[0]);
   const text = (p.extract || '').replace(/\s*\n\s*/g, '\n').trim();
-  return { title: p.title, text: text.length > 220 ? `${text.slice(0, 220)}…` : text, figs, photo: photoFrom(p) };
+  return { title: p.title, text: text.length > 220 ? `${text.slice(0, 220)}…` : text, figs, photo: photoFrom(p), geo, v: REF_VERSION };
 }
 
 export async function candidates(word) {

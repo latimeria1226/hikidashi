@@ -14,4 +14,4 @@
     npm run vendor   # Anthropic SDK をブラウザ用にまとめ直す
     python -m http.server 8123
 
-`js/parse.js` メモの読み取り ／ `js/plan.js` 出題の配分 ／ `js/shelf.js` 棚の分け方 ／ `js/formats.js` クイズの形式 ／ `js/wiki.js` 写真と記事 ／ `js/ai.js` AIへの指示 ／ `js/app.js` 画面
+`js/parse.js` メモの読み取り ／ `js/plan.js` 出題の配分 ／ `js/shelf.js` 棚の分け方 ／ `js/formats.js` クイズの形式 ／ `js/wiki.js` 写真と記事 ／ `js/map.js` 地図（データは `node tools/map.mjs` で作る。元は Natural Earth） ／ `js/ai.js` AIへの指示 ／ `js/app.js` 画面
