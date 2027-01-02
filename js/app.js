@@ -3,7 +3,8 @@ import * as ai from './ai.js';
 import { parseMemo } from './parse.js';
 import { buildPlan, pickRecall, shuffle } from './plan.js';
 import { readText } from './file.js';
-import { SHELVES, shelfOf } from './shelf.js';
+import * as wiki from './wiki.js';
+import { SHELVES, GROUPS, SHELF_VERSION, shelfOf, exactShelf, groupOf } from './shelf.js';
 import { STARTER } from './starter.js';
 
 const $ = (id) => document.getElementById(id);
@@ -25,7 +26,7 @@ let hasKey = false;
 let view = 'write';
 let openCat = null;
 
-const VERSION = 5; // sw.js の番号と揃える
+const VERSION = 6; // sw.js の番号と揃える
 const NONE = '未分類';
 const catOf = (i) => i.cat || NONE;
 const titleOf = (i) => i.title || i.term;
@@ -49,7 +50,7 @@ function status(msg) {
 let seq = 0;
 const newItem = (x) => ({
   id: crypto.randomUUID(), term: '', note: '', heading: '', title: '', cat: '', sub: '', gloss: '', check: '', unsure: false,
-  more: '', source: 'me', ai: 'todo', created: Date.now(), seq: seq++, ...x,
+  more: '', wiki: '', source: 'me', ai: 'todo', created: Date.now(), seq: seq++, ...x,
 });
 
 async function saveItem(item) {
@@ -91,11 +92,12 @@ async function enrichAll() {
         if (!now || now !== sent) continue;
         const o = got.get(n);
         const tries = (now.tries || 0) + 1;
-        if (o) await saveItem({ ...now, title: o.title, cat: now.catFixed ? now.cat : o.cat, sub: o.sub, gloss: o.gloss, check: o.check, unsure: o.unsure, ai: 'done' });
+        if (o) await saveItem({ ...now, title: o.title, cat: now.catFixed ? now.cat : exactShelf(o.cat) || now.cat, sub: o.sub, wiki: o.wiki, sv: SHELF_VERSION, gloss: o.gloss, check: o.check, unsure: o.unsure, ai: 'done' });
         else await saveItem({ ...now, tries, ai: tries >= 3 ? 'skip' : 'todo' });
       }
       render();
     }
+    await resortAll();
     status('');
   } catch (e) {
     status(`${e.message} メモは保存されています。`);
@@ -103,6 +105,36 @@ async function enrichAll() {
     enriching = false;
   }
 }
+
+// 前の棚のままのものを、新しい棚へ移す
+async function resortAll() {
+  for (;;) {
+    const old = items.filter((i) => i.ai !== 'todo' && (i.sv || 1) < SHELF_VERSION).sort((a, b) => a.created - b.created || a.seq - b.seq);
+    if (!old.length) return;
+    status(`AIが図鑑を新しい棚に並べ直しています（あと${old.length}件）`);
+    const batch = old.slice(0, 20);
+    const subs = [...new Set(items.filter((i) => i.sub && i.sv === SHELF_VERSION).map((i) => `${i.cat}：${i.sub}`))];
+    const met = (i) => i.from || quiz.find((q) => q.keptId === i.id);
+    const out = await ai.resort(batch.map((i, n) => ({ n, term: titleOf(i), note: i.note, gloss: i.gloss, question: met(i)?.q || '' })), subs);
+    const got = new Map(out.map((o) => [o.n, o]));
+    for (const [n, sent] of batch.entries()) {
+      const now = items.find((i) => i.id === sent.id);
+      if (!now || now.term !== sent.term || now.note !== sent.note) continue;
+      const o = got.get(n);
+      const tries = (now.sortTries || 0) + 1;
+      if (!o) { await saveItem({ ...now, sortTries: tries, sv: tries >= 3 ? SHELF_VERSION : now.sv }); continue; }
+      // 自分で決めた分野は動かさない。ただし、なくなった棚の名前は選び直す
+      const keep = now.catFixed && !GONE.includes(now.cat);
+      const q = met(now);
+      await saveItem({
+        ...now, cat: keep ? now.cat : exactShelf(o.cat) || shelfOf(now.cat) || now.cat, catFixed: keep, sub: o.sub, wiki: now.wiki || o.wiki,
+        gloss: o.gloss || now.gloss, from: q && { q: q.q, a: q.a }, sv: SHELF_VERSION,
+      });
+    }
+    render();
+  }
+}
+const GONE = ['建築・遺産', '地理', '歴史', '言葉', '生きもの', 'からだ・医学', '宇宙・気象', '科学・技術', '思想・信仰・心', '社会・経済', '文学・美術', '映画・芸能', '食べもの', '暮らし・雑学'];
 
 /* ---- 書く・図鑑 ---- */
 function row(i, showCat = true) {
@@ -157,20 +189,88 @@ function renderBook() {
     box.replaceChildren(h('p', { className: 'empty' }, 'メモを書くと、分野ごとの引き出しがここに並びます。'));
     return;
   }
-  const cats = [...groups].sort((a, b) => (a[0] === NONE) - (b[0] === NONE) || b[1].length - a[1].length);
-  box.replaceChildren(h('div', { className: 'chest' }, cats.map(([c, l]) => {
+  const order = (c) => (SHELVES.includes(c) ? SHELVES.indexOf(c) : 999);
+  const cats = [...groups].sort((a, b) => order(a[0]) - order(b[0]) || b[1].length - a[1].length);
+  const section = (c) => (SHELVES.includes(c) ? groupOf(c) : 'そのほか');
+  const drawers = (name) => h('div', { className: 'chest' }, cats.filter(([c]) => section(c) === name).map(([c, l]) => {
     const b = btn('', 'drawer', () => { openCat = c; renderBook(); scrollTo(0, 0); });
-    b.style.setProperty('--h', hue(c));
-    b.append(h('b', {}, c.replaceAll('/', '/\u200b')), h('i'), h('span', {}, `${l.length}件`));
+    b.style.setProperty('--h', hue(name));
+    b.append(h('b', {}, c.replaceAll(/[/・]/g, '$&\u200b')), h('i'), h('span', {}, `${l.length}件`));
     return b;
-  })));
+  }));
+  box.replaceChildren(...[...GROUPS.map((g) => g.name), 'そのほか'].filter((n) => cats.some(([c]) => section(c) === n))
+    .flatMap((n) => [h('h2', {}, n), drawers(n)]));
 }
 
 /* ---- 1件の詳細 ---- */
 function sheet(...kids) {
-  $('sheet-body').replaceChildren(h('div', { className: 'bar' }, h('h2', {}, kids.shift()), btn('閉じる', 'text', () => $('sheet').close())), ...kids);
+  $('sheet-body').replaceChildren(h('div', { className: 'bar' }, h('h2', {}, kids.shift()), btn('閉じる', 'text', () => $('sheet').close())), ...kids.filter(Boolean));
   if (!$('sheet').open) $('sheet').showModal();
   $('sheet').scrollTop = 0;
+}
+
+/* ---- 記事と写真・図 ---- */
+const link = (label, href, cls = 'link') => h('a', { href, target: '_blank', rel: 'noopener noreferrer', className: cls }, label);
+// 図は1枚を大きく、残りは横に並べる。出典へ飛べるようにする
+function figure(f) {
+  const fig = h('figure', {}, link(h('img', { src: f.src, alt: f.caption || '記事の写真', loading: 'lazy', referrerPolicy: 'no-referrer', onerror: () => fig.remove() }), f.page, ''),
+    f.caption && h('figcaption', {}, f.caption));
+  return fig;
+}
+function articleBox(ref, ...more) {
+  return h('div', { className: 'box wiki' }, h('span', { className: 'meta' }, 'Wikipedia'), h('b', {}, ref.title),
+    ref.figs.length > 0 && h('div', { className: 'figs' }, ref.figs.map(figure)),
+    ref.text && h('p', {}, ref.text),
+    h('p', { className: 'small' }, link('記事を読む', wiki.pageURL(ref.title)), '　文：CC BY-SA 4.0。写真は押すと出典が開きます。'), ...more);
+}
+const searchLinks = (word) => h('div', { className: 'acts' },
+  link('図や写真を探す', `https://www.google.com/search?udm=2&q=${encodeURIComponent(word)}`, 'quiet'),
+  link('解説サイトを探す', `https://www.google.com/search?q=${encodeURIComponent(`${word} とは`)}`, 'quiet'));
+
+// 図鑑の1件に付ける記事。一度取ったものは端末に残す
+function itemArticle(id) {
+  const box = h('div');
+  const get = () => items.find((x) => x.id === id);
+  const choose = async () => {
+    box.replaceChildren(h('p', { className: 'small' }, '記事を探しています…'));
+    try {
+      const word = titleOf(get());
+      const list = await wiki.candidates(word);
+      box.replaceChildren(h('div', { className: 'box' }, h('b', {}, list.length ? 'どの記事を載せますか' : '合いそうな記事がありませんでした'),
+        h('div', { className: 'acts' }, list.map((t) => btn(t, 'quiet', () => load(t, true))),
+          btn('載せない', 'text', async () => { await saveItem({ ...get(), ref: null, wiki: '', noRef: true }); draw(); }))), searchLinks(word));
+    } catch { draw('記事を探せませんでした。通信状況を確認してください。'); }
+  };
+  const draw = (msg) => {
+    const i = get();
+    if (!i) return;
+    const change = btn(i.ref ? '別の記事にする' : '記事を探して載せる', 'text', choose);
+    box.replaceChildren(...[i.ref && articleBox(i.ref), msg && h('p', { className: 'small' }, msg), searchLinks(titleOf(i)), change].filter(Boolean));
+  };
+  const load = async (title, chosen) => {
+    box.replaceChildren(h('p', { className: 'small' }, '写真と記事を読み込んでいます…'));
+    try {
+      const ref = await wiki.article(title);
+      const now = get();
+      // 待っている間に書き直されていたら付けない
+      if (now && ref && (chosen || now.wiki === title)) await saveItem({ ...now, ref, wiki: ref.title, noRef: false });
+      else if (now && !ref) await saveItem({ ...now, wiki: '' });
+      draw(chosen && !ref ? 'この記事は載せられませんでした。' : '');
+    } catch { draw('写真と記事を読み込めませんでした。通信状況を確認してください。'); }
+  };
+  const i = get();
+  if (!i.ref && i.wiki && !i.noRef && navigator.onLine) load(i.wiki);
+  else draw();
+  return box;
+}
+
+// クイズの答えに付ける記事
+function quizArticle(q) {
+  const box = h('div');
+  const put = () => q.ref && box.replaceChildren(articleBox(q.ref));
+  if (q.ref) put();
+  else if (q.wiki && navigator.onLine) wiki.article(q.wiki).then((ref) => { q.ref = ref; if (!ref) q.wiki = ''; put(); }).catch(() => {});
+  return box;
 }
 
 function openItem(id) {
@@ -191,7 +291,7 @@ function openItem(id) {
         const add = btn('図鑑に入れる', 'quiet', async () => {
           add.disabled = true;
           add.textContent = '入れました';
-          await saveItem(newItem({ term: x.term, gloss: x.gloss, cat: x.cat, source: 'ai', ai: 'done' }));
+          await saveItem(newItem({ term: x.term, gloss: x.gloss, cat: shelfOf(x.cat), wiki: x.wiki, sv: SHELF_VERSION, source: 'ai', ai: 'done' }));
           render();
         });
         return h('div', { className: 'box' }, h('b', {}, x.term), h('p', {}, x.gloss), h('div', { className: 'acts' }, add));
@@ -205,6 +305,8 @@ function openItem(id) {
   sheet(titleOf(i),
     h('p', { className: 'small' }, [catOf(i), i.sub].filter(Boolean).join('・'), i.source === 'ai' ? '・AIが教えてくれた知識' : ''),
     i.gloss && aiBox(i.unsure ? '自信なし。確かめてください' : '説明', i.gloss),
+    itemArticle(id),
+    i.from && h('div', { className: 'box' }, h('span', { className: 'meta' }, '出会ったクイズ'), h('p', {}, i.from.q), h('p', {}, `答え：${i.from.a}`)),
     mine && h('div', { className: 'box' }, h('span', { className: 'meta' }, '自分が書いたメモ'), h('p', {}, mine)),
     i.check && h('div', { className: 'box warn' }, h('span', { className: 'tag' }, 'AI'), '確かめてみては', h('p', {}, i.check),
       h('div', { className: 'acts' }, btn('この指摘を消す', 'quiet', async () => {
@@ -242,7 +344,7 @@ function editItem(id) {
       const newCat = cat.value.trim();
       const next = { ...now, catFixed: newCat ? now.catFixed || newCat !== now.cat : false, term: t, note: note.value.trim(), cat: newCat };
       // 内容が変わったら、AIの解説は作り直す
-      if (changed || !next.cat) Object.assign(next, { ai: 'todo', tries: 0 }, changed && { title: '', gloss: '', check: '', more: '', unsure: false });
+      if (changed || !next.cat) Object.assign(next, { ai: 'todo', tries: 0 }, changed && { title: '', gloss: '', check: '', more: '', unsure: false, wiki: '', ref: null, noRef: false, from: undefined });
       await saveItem(next);
       render();
       openItem(id);
@@ -276,7 +378,8 @@ function loadQuiz() {
   loading = (async () => {
     try {
       // 手元に問題がないときは、早く出せるように少なめに頼む
-      const plan = buildPlan(items).slice(0, quiz.some((q) => q.state === 'wait') ? 6 : 4);
+      const recent = quiz.filter((q) => q.kind !== 'recall').slice(-40).map((q) => q.cat);
+      const plan = buildPlan(items, recent, quiz.some((q) => q.state === 'wait') ? 6 : 4);
       const rated = (r) => quiz.filter((q) => q.rate === r).slice(-15).map((q) => q.q);
       const out = await ai.makeQuiz({
         request: (await db.getKV('wish')) || '',
@@ -289,7 +392,7 @@ function loadQuiz() {
       const seen = new Set(quiz.map((q) => q.a));
       const fresh = out
         .map(({ ok, planIndex, ...x }, n) => ({
-          ...x, id: crypto.randomUUID(), at: Date.now() + n, state: 'wait', itemId: x.kind === 'recall' ? plan[planIndex]?.id : undefined,
+          ...x, cat: exactShelf(x.cat) || plan[planIndex]?.cat || '', id: crypto.randomUUID(), at: Date.now() + n, state: 'wait', itemId: x.kind === 'recall' ? plan[planIndex]?.id : undefined,
         }))
         .filter((x) => x.kind === 'recall' || !seen.has(x.a));
       if (!fresh.length) throw new Error('良い問題が残りませんでした。もう一度お試しください。');
@@ -384,15 +487,18 @@ function renderQuiz() {
       foot.append(
         h('div', { className: 'pair' }, rate('good', '面白い'), rate('bad', 'いまいち')),
         btn(kept ? '図鑑に入れました' : '図鑑に入れる', 'ghost', async () => {
-          const it = newItem({ term: q.term || q.a, gloss: q.explain, cat: shelfOf(q.cat) || q.cat, source: 'ai', ai: 'done' });
+          const it = newItem({ term: q.term || q.a, gloss: q.gloss || q.explain, cat: shelfOf(q.cat) || q.cat, wiki: q.wiki || '', ref: q.ref || null,
+            from: { q: q.q, a: q.a }, sv: q.gloss ? SHELF_VERSION : 1, source: 'ai', ai: 'done' });
           q.keptId = it.id;
           await saveItem(it);
           render();
+          if (it.sv < SHELF_VERSION) enrichAll();
         }, { disabled: kept }),
         btn('次へ', 'primary', () => finish()));
     }
   }
   card.append(foot);
+  if (revealed) card.append(quizArticle(q));
   box.replaceChildren(card);
 }
 
@@ -447,6 +553,7 @@ async function openSettings() {
     h('div', { className: 'box' }, h('b', {}, 'AI'),
       h('label', {}, 'Claude APIキー', keyIn),
       h('p', { className: 'small' }, 'この端末の中だけに保存され、AIへの接続にだけ使います。'),
+      h('p', { className: 'small' }, '写真と記事はWikipediaから無料で取ります。そのとき、記事名だけをWikipediaに送ります。'),
       h('label', {}, 'モデル', sel),
       h('label', {}, 'クイズへの要望', wishIn), saveBtn,
       h('p', { className: 'small' }, `これまでの利用：${usage?.calls || 0}回、約${(usage?.usd || 0).toFixed(3)}ドル（概算）`)),

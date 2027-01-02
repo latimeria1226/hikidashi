@@ -4,6 +4,7 @@
 
 - メモ、クイズの履歴、APIキーは端末の中（IndexedDB）だけに保存する。リポジトリには入れない。
 - AIを使うときは、必要なメモを端末から直接 Claude API に送る。
+- 写真と記事は日本語版Wikipediaから取る。送るのは記事名か、利用者が探した言葉だけ。
 - 画面やコードを変えたら `sw.js` の `VERSION` を上げる。
 
 ## 開発
@@ -13,4 +14,4 @@
     npm run vendor   # Anthropic SDK をブラウザ用にまとめ直す
     python -m http.server 8123
 
-`js/parse.js` メモの読み取り ／ `js/plan.js` 出題の配分 ／ `js/ai.js` AIへの指示 ／ `js/app.js` 画面
+`js/parse.js` メモの読み取り ／ `js/plan.js` 出題の配分 ／ `js/shelf.js` 棚の分け方 ／ `js/wiki.js` 写真と記事 ／ `js/ai.js` AIへの指示 ／ `js/app.js` 画面
