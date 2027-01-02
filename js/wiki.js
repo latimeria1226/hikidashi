@@ -33,9 +33,12 @@ export function toFigures(items = [], host = HOST) {
 const figures = async (title, host) => toFigures(
   (await getJSON(`${host}/api/rest_v1/page/media-list/${encodeURIComponent(title.replaceAll(' ', '_'))}`))?.items, host);
 
+// 記事の代表写真。クイズに使うので、地図や図表（svg・png）は除く
+const photoFrom = (p) => (/\.jpe?g$/i.test(p.pageimage || '') && /^https:\/\/[a-z]+\.wikimedia\.org\//.test(p.thumbnail?.source) ? p.thumbnail.source : '');
+
 // 記事名がはっきり一致したときだけ返す。なければ null
 export async function article(title) {
-  const d = await query({ titles: title, redirects: 1, prop: 'extracts|pageprops|langlinks', lllang: 'en', exintro: 1, explaintext: 1, ppprop: 'disambiguation' });
+  const d = await query({ titles: title, redirects: 1, prop: 'extracts|pageprops|langlinks|pageimages', piprop: 'thumbnail|name', pithumbsize: 960, lllang: 'en', exintro: 1, explaintext: 1, ppprop: 'disambiguation' });
   const p = d?.query?.pages?.[0];
   if (!p || p.missing || p.invalid || p.pageprops?.disambiguation !== undefined) return null;
   let figs = await figures(p.title, HOST);
@@ -43,7 +46,7 @@ export async function article(title) {
   // 日本語版に図がなければ、英語版の図を借りる
   if (!figs.length && en) figs = (await figures(en, EN)).map((f) => ({ ...f, caption: `英語版の図${f.caption ? `：${f.caption}` : ''}` }));
   const text = (p.extract || '').replace(/\s*\n\s*/g, '\n').trim();
-  return { title: p.title, text: text.length > 220 ? `${text.slice(0, 220)}…` : text, figs };
+  return { title: p.title, text: text.length > 220 ? `${text.slice(0, 220)}…` : text, figs, photo: photoFrom(p) };
 }
 
 export async function candidates(word) {

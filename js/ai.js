@@ -1,6 +1,7 @@
 import Anthropic from '../vendor/anthropic.js';
 import * as db from './db.js';
 import { SHELVES, SHELF_GUIDE } from './shelf.js';
+import { FORMATS, fit } from './formats.js';
 
 export const MODELS = {
   'claude-haiku-5-5': { label: 'Haiku 5.5（標準・安い）', in: 0.1, out: 0.5 },
@@ -169,15 +170,17 @@ export async function resort(items, subs) {
 
 export async function makeQuiz(data, signal, state = {}) {
   const r = await ask(
-    `知識を広げるのが好きな人のために、一問一答を作る。勉強ではなく、気が向いたときに楽しむもの。
+    `知識を広げるのが好きな人のために、クイズを作る。勉強ではなく、気が向いたときに楽しむもの。
 plan の各要素につき1問を、同じ順で作る。
 - kind "new": cat の分野から出す。hint があれば、その地域や時代から選ぶ。本人がまだ知らなさそうで、知ったら人に話したくなる知識を出す。knownTerms は既に知っている語なので答えにしない。好みとレベルの手がかりにだけ使う
 - kind "recall": item のメモの内容を思い出せるように問う
 - kind "link": knownTerms のうち別々の2つを、確かな事実でつなぐ問題。自然なつながりがなければ kind を "new" にして作る
+plan の fmt が形式。同じ形式で返す:
+${[...new Set(data.plan.map((p) => p.fmt))].map((id) => `- ${id}：${FORMATS.find((f) => f.id === id).guide}`).join('\n')}
 問題の質:
 - クイズ番組の中級から上級くらい。学校で必ず習う基礎や、誰でも知っている定番は避ける
 - 細かい年号や数字を当てさせるより、意外性、由来、仕組み、「あれに名前があったのか」という発見を選ぶ
-- 答えは一つに決まる短い語句にする。問題文に答えを含めない
+- 答えは必ず一つに決まるようにする。問題文に答えを含めない
 - 芸能やスポーツは、記録、歴史、用語、名作など変わりにくい話題にする
 - asked の答えと同じものは出さない。liked に近い方向を増やし、disliked に近いものは避ける
 - request は本人からの要望なので尊重する
@@ -189,13 +192,14 @@ plan の各要素につき1問を、同じ順で作る。
     data,
     obj({
       questions: arr(obj({
+        fmt: { type: 'string', enum: FORMATS.map((f) => f.id) },
         kind: { type: 'string', enum: ['new', 'recall', 'link'] },
-        cat: shelf, q: str, a: str, explain: str, term: str, gloss: str, wiki: str,
+        cat: shelf, q: str, a: str, options: arr(str), explain: str, term: str, gloss: str, wiki: str,
       })),
     }),
     'low', { label: '問題作り', signal, state },
   );
-  const qs = r.questions.filter((x) => x.q && x.a);
+  const qs = r.questions.map((x, planIndex) => fit({ ...x, planIndex })).filter(Boolean);
   if (!qs.length) throw new AIError('問題を作れませんでした。もう一度お試しください。');
 
   // 作った本人の思い込みを減らすため、別の呼び出しで事実確認する
@@ -203,8 +207,9 @@ plan の各要素につき1問を、同じ順で作る。
   try {
     v = await ask(
     `クイズの校閲者として、一問ずつ事実を独立に確かめる。
-答えや解説に誤りがある、答えが複数ありえる、問題文に答えが含まれている、確信が持てない、のいずれかなら ok を false にする。n は入力の番号。`,
-    { questions: qs.map(({ q, a, explain, gloss }, n) => ({ n, q, a, explain, gloss })) },
+答えや解説に誤りがある、答えが複数ありえる、問題文に答えが含まれている、確信が持てない、のいずれかなら ok を false にする。n は入力の番号。
+fmt ごとに見る点：choice・photo・zoom は options のうち正解が一つだけか。tf は q の真偽と a が合っているか。odd は残り3つの共通点が事実で、別の答えがありえないか。order は options の並びが q の基準どおりか。hints は options がすべて a に当てはまるか。kanji は a が q の正しい読みか。`,
+    { questions: qs.map(({ fmt, q, a, options, explain, gloss }, n) => ({ n, fmt, q, a, options, explain, gloss })) },
     obj({ results: arr(obj({ n: int, ok: bool })) }),
     'low', { label: '事実確認', signal, state },
     );
@@ -214,7 +219,7 @@ plan の各要素につき1問を、同じ順で作る。
     v = { results: qs.map((_, n) => ({ n, ok: true })), skipped: true };
   }
   const ok = new Set(v.results.filter((x) => x.ok).map((x) => x.n));
-  return qs.map((x, n) => ({ ...x, planIndex: r.questions.indexOf(x), unchecked: !!v.skipped, ok: ok.has(n) })).filter((x) => x.ok);
+  return qs.map((x, n) => ({ ...x, unchecked: !!v.skipped, ok: ok.has(n) })).filter((x) => x.ok);
 }
 
 export const dig = (item, knownTerms) => ask(

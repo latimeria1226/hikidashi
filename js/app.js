@@ -6,6 +6,7 @@ import { readText } from './file.js';
 import * as wiki from './wiki.js';
 import { SHELVES, GROUPS, SHELF_VERSION, shelfOf, exactShelf, groupOf } from './shelf.js';
 import { STARTER } from './starter.js';
+import { FORMATS, MIX, formatOf, hasOptions, isPhoto, keyOf } from './formats.js';
 
 const $ = (id) => document.getElementById(id);
 // 文字は必ずテキストとして入れる（メモやAIの文をHTMLとして解釈させない）
@@ -25,8 +26,9 @@ let quiz = [];
 let hasKey = false;
 let view = 'write';
 let openCat = null;
+let mode = MIX; // 選んでいるクイズの形式
 
-const VERSION = 6; // sw.js の番号と揃える
+const VERSION = 7; // sw.js の番号と揃える
 const NONE = '未分類';
 const catOf = (i) => i.cat || NONE;
 const titleOf = (i) => i.title || i.term;
@@ -138,11 +140,14 @@ const GONE = ['建築・遺産', '地理', '歴史', '言葉', '生きもの', '
 
 /* ---- 書く・図鑑 ---- */
 function row(i, showCat = true) {
-  return h('button', { type: 'button', className: 'row', onclick: () => openItem(i.id) },
-    showCat && h('span', { className: 'meta' }, catOf(i)),
-    h('b', {}, titleOf(i)),
-    !i.gloss && i.note && h('span', { className: 'note' }, i.note),
-    i.gloss && h('span', { className: 'ai' }, h('span', { className: 'tag' }, i.unsure ? 'AI・自信なし' : 'AI'), i.gloss));
+  const src = thumbOf(i);
+  return tint(h('button', { type: 'button', className: 'row', onclick: () => openItem(i.id) },
+    h('span', { className: 'body' },
+      showCat && h('span', { className: 'meta dot' }, catOf(i)),
+      h('b', {}, titleOf(i)),
+      (i.gloss || i.note) && h('span', { className: 'sum' }, i.gloss || i.note),
+      i.unsure && h('span', { className: 'tag' }, 'AI・自信なし')),
+    src && photo(src, 'thumb')), catOf(i));
 }
 
 function renderWrite() {
@@ -150,6 +155,12 @@ function renderWrite() {
   $('recent').replaceChildren(...(list.length ? list.map((i) => row(i))
     : [h('p', { className: 'empty' }, 'まだありません。今あるメモは、右上の設定からまとめて取り込めます。')]));
 }
+
+// 大分類ごとの色。自分で作った分野は名前から決める
+const HUES = { 歴史: 28, 地理: 182, 生きもの: 152, 建築: 48, 'からだ・医学': 10, '宇宙・地球': 280, '科学・技術': 258, 言葉: 335, '思想・心': 305, 社会: 232, '文化・芸術': 355, スポーツ: 38, 暮らし: 205 };
+const tint = (el, cat) => { el.style.setProperty('--h', HUES[groupOf(cat)] ?? hue(cat || NONE)); return el; };
+const thumbOf = (i) => i.ref?.photo || i.ref?.figs?.[0]?.src || '';
+const photo = (src, cls) => h('img', { src, alt: '', className: cls, loading: 'lazy', referrerPolicy: 'no-referrer', onerror: (e) => e.target.remove() });
 
 function hue(s) {
   let n = 7;
@@ -180,7 +191,7 @@ function renderBook() {
   if (openCat && groups.has(openCat)) {
     const list = groups.get(openCat).sort((a, b) => a.created - b.created || a.seq - b.seq);
     box.replaceChildren(
-      h('div', { className: 'bar' }, h('h2', {}, `${openCat}　${list.length}件`), btn('一覧へ戻る', 'text', () => { openCat = null; renderBook(); scrollTo(0, 0); })),
+      h('div', { className: 'bar' }, h('h2', { className: 'big' }, openCat, h('small', {}, `${list.length}件`)), btn('一覧へ戻る', 'text', () => { openCat = null; renderBook(); scrollTo(0, 0); })),
       ...bySub(list));
     return;
   }
@@ -192,14 +203,20 @@ function renderBook() {
   const order = (c) => (SHELVES.includes(c) ? SHELVES.indexOf(c) : 999);
   const cats = [...groups].sort((a, b) => order(a[0]) - order(b[0]) || b[1].length - a[1].length);
   const section = (c) => (SHELVES.includes(c) ? groupOf(c) : 'そのほか');
-  const drawers = (name) => h('div', { className: 'chest' }, cats.filter(([c]) => section(c) === name).map(([c, l]) => {
-    const b = btn('', 'drawer', () => { openCat = c; renderBook(); scrollTo(0, 0); });
-    b.style.setProperty('--h', hue(name));
-    b.append(h('b', {}, c.replaceAll(/[/・]/g, '$&\u200b')), h('i'), h('span', {}, `${l.length}件`));
-    return b;
-  }));
-  box.replaceChildren(...[...GROUPS.map((g) => g.name), 'そのほか'].filter((n) => cats.some(([c]) => section(c) === n))
-    .flatMap((n) => [h('h2', {}, n), drawers(n)]));
+  // 引き出し。中に写真があれば表に貼る。半端な段は、いちばん多い棚を広くして埋める
+  const drawers = (name) => {
+    const list = cats.filter(([c]) => section(c) === name);
+    const big = list.length % 2 ? list.reduce((a, b) => (b[1].length > a[1].length ? b : a))[0] : '';
+    return h('div', { className: 'chest' }, list.map(([c, l]) => {
+      const src = l.map((i) => i.ref?.photo || i.ref?.figs?.find((f) => f.lead && /\.jpe?g/i.test(f.src))?.src).find(Boolean);
+      const b = btn('', `drawer${c === big ? ' wide' : ''}${src ? ' pic' : ''}`, () => { openCat = c; renderBook(); scrollTo(0, 0); });
+      b.append(...[src && photo(src, ''), h('b', {}, c.replaceAll(/[/・]/g, '$&\u200b')), h('span', {}, String(l.length), h('small', {}, '件'))].filter(Boolean));
+      return tint(b, c);
+    }));
+  };
+  box.replaceChildren(h('p', { className: 'total' }, h('b', {}, String(items.length)), 'の知識'),
+    ...[...GROUPS.map((g) => g.name), 'そのほか'].filter((n) => cats.some(([c]) => section(c) === n))
+      .flatMap((n) => [h('h2', {}, n), drawers(n)]));
 }
 
 /* ---- 1件の詳細 ---- */
@@ -301,9 +318,10 @@ function openItem(id) {
     digBtn.textContent = 'もう一度聞く';
   });
   const more = h('div', {}, i.more && aiBox('もっと知る', i.more));
+  tint($('sheet'), catOf(i));
   const mine = i.title && i.title !== i.term ? [i.term, i.note].filter(Boolean).join('\n') : i.note;
   sheet(titleOf(i),
-    h('p', { className: 'small' }, [catOf(i), i.sub].filter(Boolean).join('・'), i.source === 'ai' ? '・AIが教えてくれた知識' : ''),
+    h('p', { className: 'small crumb' }, [catOf(i), i.sub].filter(Boolean).join('・'), i.source === 'ai' ? '・AIが教えてくれた知識' : ''),
     i.gloss && aiBox(i.unsure ? '自信なし。確かめてください' : '説明', i.gloss),
     itemArticle(id),
     i.from && h('div', { className: 'box' }, h('span', { className: 'meta' }, '出会ったクイズ'), h('p', {}, i.from.q), h('p', {}, `答え：${i.from.a}`)),
@@ -371,6 +389,33 @@ function localRecall() {
   };
 }
 
+const waiting = () => quiz.filter((q) => q.state === 'wait' && (mode === MIX || formatOf(q).id === mode));
+// 選択肢の並び。並べ替えの問題で、最初から正しい順にならないようにする
+function mixUp(list) {
+  let r = shuffle(list);
+  while (r.join() === list.join()) r = shuffle(list);
+  return r;
+}
+
+// 写真の問題には写真を付ける。答えの記事に代表写真がないものは出さない
+async function withPhotos(list, signal) {
+  const plain = (t) => t.replace(/[（(].*?[)）]|[\s・=＝]/g, '');
+  const out = [];
+  for (const q of list) {
+    if (!isPhoto(q)) { out.push(q); continue; }
+    Object.assign(loadState, { label: '写真探し', phase: q.cat, began: Date.now() });
+    let ref = await wiki.article(q.a).catch(() => null);
+    if (!ref?.photo && q.wiki && q.wiki !== q.a) {
+      const other = await wiki.article(q.wiki).catch(() => null);
+      // 別のものの写真を出さないよう、記事名が答えと重なるときだけ使う
+      if (other && (plain(other.title).includes(plain(q.a)) || plain(q.a).includes(plain(other.title)))) ref = other;
+    }
+    if (signal.aborted) throw new Error('中断しました。');
+    if (ref?.photo) out.push({ ...q, ref, photo: ref.photo, wiki: ref.title });
+  }
+  return out;
+}
+
 function loadQuiz() {
   if (loading || !hasKey) return loading;
   quizError = '';
@@ -379,22 +424,25 @@ function loadQuiz() {
     try {
       // 手元に問題がないときは、早く出せるように少なめに頼む
       const recent = quiz.filter((q) => q.kind !== 'recall').slice(-40).map((q) => q.cat);
-      const plan = buildPlan(items, recent, quiz.some((q) => q.state === 'wait') ? 6 : 4);
+      const fmts = quiz.slice(-40).map((q) => formatOf(q).id);
+      const plan = buildPlan(items, { recent, fmts, mode, size: waiting().length ? 6 : 4 });
       const rated = (r) => quiz.filter((q) => q.rate === r).slice(-15).map((q) => q.q);
       const out = await ai.makeQuiz({
         request: (await db.getKV('wish')) || '',
         plan: plan.map(({ id, ...p }) => p),
         knownTerms: knownTerms(),
-        asked: quiz.slice(-80).map((q) => q.a),
+        asked: quiz.slice(-80).map((q) => (keyOf(q) === q.a ? q.a : q.term || q.q)),
         liked: rated('good'),
         disliked: rated('bad'),
       }, ctl.signal, loadState = {});
-      const seen = new Set(quiz.map((q) => q.a));
-      const fresh = out
+      const seen = new Set(quiz.map(keyOf));
+      const made = out
         .map(({ ok, planIndex, ...x }, n) => ({
-          ...x, cat: exactShelf(x.cat) || plan[planIndex]?.cat || '', id: crypto.randomUUID(), at: Date.now() + n, state: 'wait', itemId: x.kind === 'recall' ? plan[planIndex]?.id : undefined,
+          ...x, show: x.fmt === 'tf' ? x.options : x.options.length && x.fmt !== 'hints' ? mixUp(x.options) : undefined,
+          cat: exactShelf(x.cat) || plan[planIndex]?.cat || '', id: crypto.randomUUID(), at: Date.now() + n, state: 'wait', itemId: x.kind === 'recall' ? plan[planIndex]?.id : undefined,
         }))
-        .filter((x) => x.kind === 'recall' || !seen.has(x.a));
+        .filter((x) => x.kind === 'recall' || !seen.has(keyOf(x)));
+      const fresh = await withPhotos(made, ctl.signal);
       if (!fresh.length) throw new Error('良い問題が残りませんでした。もう一度お試しください。');
       quiz.push(...fresh);
       await db.putAll('quiz', fresh);
@@ -422,10 +470,13 @@ const waitText = () => (loadState.began ? `${loadState.label}・${loadState.phas
 setInterval(() => { const e = $('quiz-wait'); if (e && loading) e.textContent = waitText(); }, 1000);
 
 function nextQuiz() {
+  const last = current?.fmt;
   revealed = false;
+  play = { shown: 1, zoom: 0, order: [] };
   if (hasKey) {
-    const wait = quiz.filter((q) => q.state === 'wait');
-    current = wait[0] || null;
+    const wait = waiting();
+    // 同じ形式が続かないように選ぶ
+    current = wait.find((q) => mode !== MIX || q.fmt !== last) || wait[0] || null;
     if (wait.length <= 3 && navigator.onLine && !quizError) loadQuiz();
     if (!current && (quizError || !navigator.onLine)) current = localRecall() || null;
   } else {
@@ -455,51 +506,144 @@ async function finish(result) {
   scrollTo(0, 0);
 }
 
+/* ---- クイズの画面 ---- */
+let play = {};
+let shownId = null;
+const KIND = { new: '', recall: '前に書いたメモから', link: 'メモとメモのつながり' };
+
+function renderModes() {
+  $('modes').hidden = !hasKey;
+  $('modes').replaceChildren(...[{ id: MIX, name: 'おまかせ' }, ...FORMATS].map((f) => btn(f.name, 'chip', () => setMode(f.id), { ariaPressed: String(mode === f.id) })));
+  $('modes').querySelector('[aria-pressed=true]')?.scrollIntoView({ block: 'nearest', inline: 'center' });
+}
+async function setMode(id) {
+  if (id === mode) return;
+  mode = id;
+  await db.setKV('mode', id);
+  quizError = '';
+  current = null;
+  renderModes();
+  // 別の形式を用意している途中なら、やめて選ばれた形式を頼む
+  if (loading) loadCtl.abort();
+  nextQuiz();
+}
+
+function answer(pick, ok) {
+  play.pick = pick;
+  play.ok = ok;
+  revealed = true;
+  renderQuiz();
+}
+
+// 写真。ズームアップは寄った状態から、押すたびに引いていく
+const ZOOM = [7, 4, 2.2, 1];
+function photoView(q) {
+  const big = h('img', { src: q.photo, alt: revealed ? q.a : '問題の写真', referrerPolicy: 'no-referrer' });
+  const say = h('p', { className: 'small', hidden: true }, '写真を表示できませんでした。「次へ」で別の問題に進めます。');
+  big.onerror = () => { big.hidden = true; say.hidden = false; };
+  const box = h('div', { className: 'photo' }, big, say);
+  if (q.fmt === 'zoom' && !revealed) {
+    const set = () => { big.style.transform = `scale(${ZOOM[play.zoom]})`; };
+    const out = btn('引いて見る', 'pill', () => {
+      play.zoom++;
+      set();
+      out.hidden = play.zoom >= ZOOM.length - 1;
+    });
+    out.hidden = play.zoom >= ZOOM.length - 1;
+    set();
+    box.append(out);
+  }
+  return box;
+}
+
+function optionList(q) {
+  return h('div', { className: q.fmt === 'tf' ? 'opts two' : 'opts' }, q.show.map((o) => {
+    const mark = revealed && (o === q.a ? 'right' : o === play.pick ? 'wrong' : 'rest');
+    return btn('', `opt ${mark || ''}`, () => answer(o, o === q.a), { disabled: revealed });
+  }).map((b, n) => {
+    b.append(h('span', {}, q.show[n]), revealed && q.show[n] === q.a ? h('i', {}, '正解') : revealed && q.show[n] === play.pick ? h('i', {}, '選んだ答え') : '');
+    return b;
+  }));
+}
+
+// 押した順に番号が付く。もう一度押すと外れる
+function orderList(q) {
+  if (revealed) return h('ol', { className: 'steps' }, q.options.map((o) => h('li', {}, o)));
+  return h('div', { className: 'opts' }, q.show.map((o) => {
+    const at = play.order.indexOf(o);
+    const b = btn('', `opt${at < 0 ? '' : ' on'}`, () => {
+      play.order = at < 0 ? [...play.order, o] : play.order.filter((x) => x !== o);
+      if (play.order.length === q.options.length) answer(play.order.join(' → '), play.order.join() === q.options.join());
+      else renderQuiz();
+    }, { ariaLabel: at < 0 ? o : `${at + 1}番目 ${o}` });
+    b.append(h('em', {}, at < 0 ? '' : String(at + 1)), h('span', {}, o));
+    return b;
+  }));
+}
+
 function renderQuiz() {
   const box = $('quiz');
   const q = current;
   if (!q) {
-    const msg = loading ? 'AIが面白そうな問題を探しています。少しだけお待ちください。'
+    shownId = null;
+    const msg = loading ? '面白そうな問題を探しています'
       : quizError || (hasKey ? '今は出せる問題がありません。' : '見本はここまでです。設定でAPIキーを入れると、新しい問題が出続けます。');
-    box.replaceChildren(h('div', { className: 'q' }, h('p', { className: 'ask' }, msg),
+    const card = h('div', { className: `q blank${loading ? ' busy' : ''}` },
+      h('p', { className: 'ask' }, msg),
       loading && h('p', { id: 'quiz-wait', className: 'kind' }, waitText()),
       loading && h('div', { className: 'foot' },
-        items.some(canRecall) && btn('待つ間、メモから1問', 'primary', () => { current = localRecall() || null; revealed = false; renderQuiz(); }),
+        items.some(canRecall) && btn('待つ間、メモから1問', 'primary', () => { current = localRecall() || null; revealed = false; play = { shown: 1, zoom: 0, order: [] }; renderQuiz(); }),
         btn('やり直す', 'ghost', () => loadCtl.abort())),
-      !loading && h('div', { className: 'foot' }, hasKey ? btn('もう一度探す', 'primary', () => { quizError = ''; nextQuiz(); }) : btn('設定を開く', 'primary', openSettings))));
+      !loading && h('div', { className: 'foot' }, hasKey ? btn('もう一度探す', 'primary', () => { quizError = ''; nextQuiz(); }) : btn('設定を開く', 'primary', openSettings)));
+    box.replaceChildren(card);
     return;
   }
-  const name = { new: '新しい知識', recall: '前に書いたメモから', link: 'メモとメモのつながり' }[q.kind];
   const foot = h('div', { className: 'foot' });
-  const card = h('div', { className: 'q' },
+  const card = h('div', { className: `q f-${formatOf(q).id}${shownId === q.id ? '' : ' enter'}` },
     q.local && quizError && h('p', { className: 'small' }, `新しい問題を用意できませんでした。${quizError}`),
-    h('p', { className: 'kind' }, [q.cat, name, q.sample && '見本', q.unchecked && '事実確認なし'].filter(Boolean).join('・')),
+    h('p', { className: 'kind' }, h('b', {}, formatOf(q).name), [q.cat, KIND[q.kind], q.sample && '見本', q.unchecked && '事実確認なし'].filter(Boolean).join('・')),
+    isPhoto(q) && photoView(q),
     h('p', { className: 'ask note' }, q.q));
+  tint(card, q.cat);
+  shownId = q.id;
+
+  if (q.fmt === 'hints') {
+    const n = revealed ? q.options.length : play.shown;
+    card.append(h('ol', { className: 'hints' }, q.options.slice(0, n).map((o) => h('li', {}, o))));
+  }
   if (!revealed) {
-    foot.append(btn('答えを見る', 'primary', () => { revealed = true; renderQuiz(); }));
+    if (hasOptions(q)) card.append(optionList(q));
+    if (q.fmt === 'order') card.append(h('p', { className: 'small' }, '順番に押してください'), orderList(q));
+    if (q.fmt === 'hints' && play.shown < q.options.length) foot.append(btn(`次のヒント（あと${q.options.length - play.shown}つ）`, 'ghost', () => { play.shown++; renderQuiz(); }));
+    const open = () => { revealed = true; renderQuiz(); };
+    foot.append(hasOptions(q) || q.fmt === 'order' ? btn('わからない', 'ghost', open) : btn('答えを見る', 'primary', open));
   } else {
-    card.append(h('div', { className: 'ans' }, h('strong', {}, q.a), q.explain && h('p', {}, q.explain)));
+    const verdict = play.ok === true ? '正解！' : play.ok === false ? '残念' : '答え';
+    card.append(h('div', { className: 'ans', role: 'status' }, h('p', { className: `verdict ${play.ok === true ? 'yes' : ''}` }, verdict),
+      q.fmt === 'order' ? orderList(q) : h('strong', {}, q.a),
+      play.ok === false && q.fmt !== 'odd' && q.fmt !== 'tf' && h('p', { className: 'small' }, `あなたの答え：${play.pick}`),
+      q.explain && h('p', {}, q.explain)));
+    if (q.fmt === 'odd') card.append(optionList(q));
     if (q.kind === 'recall') {
-      foot.append(h('div', { className: 'pair' }, btn('忘れてた', 'ghost', () => finish('forgot')), btn('覚えてた', 'primary', () => finish('knew'))));
+      if (play.ok != null) foot.append(btn('次へ', 'primary', () => finish(play.ok ? 'knew' : 'forgot')));
+      else foot.append(h('div', { className: 'pair' }, btn('忘れてた', 'ghost', () => finish('forgot')), btn('覚えてた', 'primary', () => finish('knew'))));
     } else {
       const rate = (r, label) => btn(label, 'ghost', () => { q.rate = q.rate === r ? '' : r; renderQuiz(); }, { ariaPressed: String(q.rate === r) });
       const kept = items.some((i) => i.id === q.keptId);
-      foot.append(
-        h('div', { className: 'pair' }, rate('good', '面白い'), rate('bad', 'いまいち')),
+      foot.append(btn('次へ', 'primary', () => finish()),
         btn(kept ? '図鑑に入れました' : '図鑑に入れる', 'ghost', async () => {
           const it = newItem({ term: q.term || q.a, gloss: q.gloss || q.explain, cat: shelfOf(q.cat) || q.cat, wiki: q.wiki || '', ref: q.ref || null,
-            from: { q: q.q, a: q.a }, sv: q.gloss ? SHELF_VERSION : 1, source: 'ai', ai: 'done' });
+            from: { q: isPhoto(q) ? `（写真を見て）${q.q}` : q.q, a: q.a }, sv: q.gloss ? SHELF_VERSION : 1, source: 'ai', ai: 'done' });
           q.keptId = it.id;
           await saveItem(it);
           render();
           if (it.sv < SHELF_VERSION) enrichAll();
         }, { disabled: kept }),
-        btn('次へ', 'primary', () => finish()));
+        h('div', { className: 'pair' }, rate('good', '面白い'), rate('bad', 'いまいち')));
     }
   }
   card.append(foot);
-  if (revealed) card.append(quizArticle(q));
-  box.replaceChildren(card);
+  box.replaceChildren(card, ...(revealed ? [quizArticle(q)] : []));
 }
 
 /* ---- 設定 ---- */
@@ -609,6 +753,7 @@ function show(v) {
   for (const n of ['write', 'book', 'quiz']) $(`v-${n}`).hidden = n !== v;
   document.querySelectorAll('nav button').forEach((b) => (b.dataset.v === v ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current')));
   $('title').textContent = { write: '書く', book: '図鑑', quiz: 'クイズ' }[v];
+  if (v === 'quiz') renderModes();
   if (v === 'quiz' && !current) nextQuiz();
   else render();
   scrollTo(0, 0);
@@ -618,6 +763,8 @@ async function load() {
   quiz.sort((a, b) => a.at - b.at);
   seq = Math.max(0, ...items.map((i) => (i.seq || 0) + 1));
   hasKey = !!(await db.getKV('apiKey'));
+  mode = (await db.getKV('mode')) || MIX;
+  if (mode !== MIX && !FORMATS.some((f) => f.id === mode)) mode = MIX;
 }
 
 const DRAFT = 'hikidashi-draft';
@@ -635,7 +782,7 @@ $('write').addEventListener('submit', async (e) => {
 $('search').addEventListener('input', renderBook);
 $('gear').addEventListener('click', openSettings);
 $('sheet').addEventListener('click', (e) => { if (e.target === $('sheet')) $('sheet').close(); });
-$('sheet').addEventListener('close', () => { if (view === 'quiz' && !current) nextQuiz(); else render(); });
+$('sheet').addEventListener('close', () => { if (view === 'quiz') renderModes(); if (view === 'quiz' && !current) nextQuiz(); else render(); });
 document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click', () => show(b.dataset.v)));
 addEventListener('online', enrichAll);
 document.addEventListener('visibilitychange', () => {

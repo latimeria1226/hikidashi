@@ -7,7 +7,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://api.anthropic.com https://ja.wikipedia.org https://en.wikipedia.org; img-src 'self' data: https://*.wikimedia.org; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex">
-<meta name="theme-color" content="#0f4a3c">
+<meta name="theme-color" content="#14161b">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="ひきだし">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -38,13 +38,13 @@
     <div id="book"></div>
   </section>
 
-  <section id="v-quiz" hidden><div id="quiz"></div></section>
+  <section id="v-quiz" hidden><div id="modes" role="group" aria-label="クイズの形式" hidden></div><div id="quiz"></div></section>
 </main>
 
 <nav aria-label="画面">
   <button data-v="write"><svg viewBox="0 0 24 24"><path d="M4 20l1-4L16 5l3 3L8 19z"/></svg>書く</button>
   <button data-v="book"><svg viewBox="0 0 24 24"><path d="M4 4h16v16H4zM4 12h16M10 8h4M10 16h4"/></svg>図鑑</button>
-  <button data-v="quiz"><svg viewBox="0 0 24 24"><path d="M8.5 9a3.5 3.5 0 1 1 5 3.2c-1 .5-1.5 1.200-1.500 2.300M12 18.500v.1"/></svg>クイズ</button>
+  <button data-v="quiz"><svg viewBox="0 0 24 24"><path d="M8.5 9a3.5 3.5 0 1 1 5 3.2c-1 .5-1.5 1.2-1.5 2.3M12 18.5v.1"/></svg>クイズ</button>
 </nav>
 
 <dialog id="sheet"><div id="sheet-body"></div></dialog>
