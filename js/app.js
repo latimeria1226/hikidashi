@@ -23,7 +23,7 @@ let openCat = null;
 let bookView = 'list'; // 図鑑の見方（list / map / time）
 let mode = MIX; // 選んでいるクイズの形式
 
-const VERSION = 9; // sw.js の番号と揃える
+const VERSION = 10; // sw.js の番号と揃える
 const NONE = '未分類';
 const catOf = (i) => i.cat || NONE;
 const titleOf = (i) => i.title || i.term;
