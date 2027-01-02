@@ -2,6 +2,7 @@ import Anthropic from '../vendor/anthropic.js';
 import * as db from './db.js';
 import { SHELVES, SHELF_GUIDE } from './shelf.js';
 import { FORMATS, fit } from './formats.js';
+import { CARD_GUIDE } from './card.js';
 
 export const MODELS = {
   'claude-haiku-5-5': { label: 'Haiku 5.5（標準・安い）', in: 0.1, out: 0.5 },
@@ -163,6 +164,22 @@ export async function resort(items, subs) {
 - wiki: ${WIKI}`,
     { subs, items },
     obj({ items: arr(obj({ n: int, cat: shelf, sub: str, gloss: str, wiki: str })) }),
+    'low',
+  );
+  return r.items;
+}
+
+// 分野ごとの見せ方（年表、地図、大きさ比べなど）に使う短いデータ
+export async function makeCards(items) {
+  const r = await ask(
+    `図鑑の各項目について、ひと目で分かる見どころをまとめる。入力の items それぞれについて返す。数や年は、確かなものだけを書く。
+- n: 入力と同じ番号
+${CARD_GUIDE}`,
+    { items },
+    obj({ items: arr(obj({
+      n: int, facts: arr(obj({ k: str, v: str })), year: int, yearWhat: str, codes: arr(str), codesWhat: str,
+      sizeCm: { type: 'number' }, sizeWhat: str, reading: str, example: str,
+    })) }),
     'low',
   );
   return r.items;

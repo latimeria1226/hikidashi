@@ -36,15 +36,24 @@ const figures = async (title, host) => toFigures(
 // 記事の代表写真。クイズに使うので、地図や図表（svg・png）は除く
 const photoFrom = (p) => (/\.jpe?g$/i.test(p.pageimage || '') && /^https:\/\/[a-z]+\.wikimedia\.org\//.test(p.thumbnail?.source) ? p.thumbnail.source : '');
 
-export const REF_VERSION = 2; // 記事から取る内容を増やしたら上げる。次に開いたときに取り直す
+export const REF_VERSION = 3; // 記事から取る内容を増やしたら上げる。次に開いたときに取り直す
 // 場所の座標。月や火星のものは除く
 export function geoFrom(p) {
   const c = (p?.coordinates || []).find((x) => (x.globe || 'earth') === 'earth' && Number.isFinite(x.lat) && Number.isFinite(x.lon));
   return c ? { lat: c.lat, lon: c.lon } : null;
 }
 
+// 記事に載っている音。言葉の発音だけのものと、記事の読み上げは除く。iPhoneで鳴るMP3版を使う
+export function toSounds(pages = []) {
+  return pages.map((p) => ({ name: p.title.replace(/^[^:]+:/, '').replace(/\.\w+$/, '').replaceAll('_', ' '), v: p.videoinfo?.[0] }))
+    .map(({ name, v }) => ({ name, page: v?.descriptionurl || '', sec: v?.duration || 0, src: v?.derivatives?.find((d) => d.type?.startsWith('audio/mpeg'))?.src || (/audio\/(mpeg|wav|x-wav)/.test(v?.mime) ? v.url : '') }))
+    .filter((s) => s.src.startsWith('https://upload.wikimedia.org/') && s.sec >= 1 && !/^[a-z]{2,3}(-[a-z]{2,})?-|^LL-|pronunciation|spoken|発音/i.test(s.name))
+    .sort((a, b) => (b.sec >= 3) - (a.sec >= 3)).slice(0, 3).map(({ name, page, src }) => ({ name, page, src }));
+}
+const sounds = async (title, host) => toSounds((await query({ titles: title, generator: 'images', gimlimit: 50, prop: 'videoinfo', viprop: 'url|mime|derivatives|size' }, host))?.query?.pages);
+
 // 記事名がはっきり一致したときだけ返す。なければ null
-export async function article(title) {
+export async function article(title, { sound = false } = {}) {
   const d = await query({ titles: title, redirects: 1, prop: 'extracts|pageprops|langlinks|pageimages|coordinates', coprop: 'globe', piprop: 'thumbnail|name', pithumbsize: 960, lllang: 'en', exintro: 1, explaintext: 1, ppprop: 'disambiguation' });
   const p = d?.query?.pages?.[0];
   if (!p || p.missing || p.invalid || p.pageprops?.disambiguation !== undefined) return null;
@@ -55,8 +64,10 @@ export async function article(title) {
   // 座標も、日本語版になければ英語版で補う（月や火星の座標があるものは地球の場所ではない）
   let geo = geoFrom(p);
   if (!geo && en && !p.coordinates) geo = geoFrom((await query({ titles: en, redirects: 1, prop: 'coordinates', coprop: 'globe' }, EN))?.query?.pages?.[0]);
+  let heard = sound ? await sounds(p.title, HOST) : [];
+  if (sound && !heard.length && en) heard = await sounds(en, EN);
   const text = (p.extract || '').replace(/\s*\n\s*/g, '\n').trim();
-  return { title: p.title, text: text.length > 220 ? `${text.slice(0, 220)}…` : text, figs, photo: photoFrom(p), geo, v: REF_VERSION };
+  return { title: p.title, text: text.length > 220 ? `${text.slice(0, 220)}…` : text, figs, photo: photoFrom(p), geo, sounds: heard, v: REF_VERSION };
 }
 
 export async function candidates(word) {

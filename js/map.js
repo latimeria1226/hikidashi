@@ -1,8 +1,9 @@
 // 場所の地図。地図データはアプリに入っているので、圏外でも描ける
 let world;
 // 差分で詰めた座標を戻し、外枠を添えておく
-export const unpack = (raw) => raw.map(([name, rings]) => ({
+export const unpack = (raw) => raw.map(([name, rings, code]) => ({
   name,
+  code,
   rings: rings.map((r) => {
     const p = new Float32Array(r.length);
     let x = 0; let y = 0; let w = 999; let s = 999; let e = -999; let n = -999;
@@ -39,8 +40,39 @@ export const placeName = (near) => (near.length > 1 ? `${near.map((c) => c.name)
 export const SPANS = [150, 60, 22, 8]; // 横幅（経度の度数）。広い順
 const FONT = '"Hiragino Sans","Yu Gothic UI",sans-serif';
 
+// 指定した国々が収まる中心と幅。離れすぎていたら世界全体
+export async function viewOf(codes) {
+  const big = (await load()).filter((c) => codes.includes(c.code)).map((c) => c.rings.reduce((a, b) => (b.size > a.size ? b : a)));
+  if (!big.length) return null;
+  const w = Math.min(...big.map((r) => r.w)); const e = Math.max(...big.map((r) => r.e));
+  const s = Math.min(...big.map((r) => r.s)); const n = Math.max(...big.map((r) => r.n));
+  const lat = (s + n) / 2;
+  const span = Math.max((e - w) * 1.3, ((n - s) * 2.2) / Math.max(0.35, Math.cos((lat * Math.PI) / 180)), 40);
+  return span > 230 ? { lat: 12, lon: 150, span: 360 } : { lat, lon: (w + e) / 2, span };
+}
+
+// 印が全部入る、いちばん狭い範囲。日付変更線をまたいでもよい
+export function fitPins(pins) {
+  const lats = pins.map((p) => p.lat);
+  const s = Math.min(...lats); const n = Math.max(...lats);
+  const best = pins.map((p) => ({ from: p.lon, wide: Math.max(...pins.map((q) => (((q.lon - p.lon) % 360) + 360) % 360)) })).sort((a, b) => a.wide - b.wide)[0];
+  return { lat: (s + n) / 2, lon: ((best.from + best.wide / 2 + 540) % 360) - 180, span: Math.max(24, Math.min(360, Math.max(best.wide * 1.25, (n - s) * 1.3))) };
+}
+
+// 印の画面上の位置。描くときと、押された印を探すときに使う
+export function project({ width: W, height: H }, { lat, lon }, span, p) {
+  const kx = W / span;
+  const ky = kx / Math.max(0.35, Math.cos((lat * Math.PI) / 180));
+  const half = H / 2 / ky;
+  const mid = half >= 88 ? 0 : Math.max(-88 + half, Math.min(88 - half, lat));
+  let d = p.lon - lon;
+  d -= Math.round(d / 360) * 360;
+  return [W / 2 + d * kx, H / 2 - (p.lat - mid) * ky];
+}
+
 // lat, lon を真ん中にして描き、場所の呼び名を返す
-export async function drawMap(canvas, { lat, lon }, span, { simple = false } = {}) {
+// codes：場所の印のかわりに塗る国々、pins：名前付きの印
+export async function drawMap(canvas, { lat, lon }, span, { simple = false, codes = null, pins = null } = {}) {
   const list = await load();
   const g = canvas.getContext('2d');
   const { width: W, height: H } = canvas;
@@ -52,7 +84,7 @@ export async function drawMap(canvas, { lat, lon }, span, { simple = false } = {
   const mid = half >= 88 ? 0 : Math.max(-88 + half, Math.min(88 - half, lat));
   const X = (x) => W / 2 + (x - lon) * kx;
   const Y = (y) => H / 2 - (y - mid) * ky;
-  const near = countriesNear(list, lat, lon);
+  const near = codes ? list.filter((c) => c.code && codes.includes(c.code)) : pins ? [] : countriesNear(list, lat, lon);
   g.fillStyle = '#c9dfec';
   g.fillRect(0, 0, W, H);
   g.lineJoin = 'round';
@@ -71,7 +103,7 @@ export async function drawMap(canvas, { lat, lon }, span, { simple = false } = {
       }
     }
     if (!best) continue;
-    g.fillStyle = near.includes(c) ? (c === near[0] ? '#ffd27a' : '#ffe9bd') : '#fbf9f3';
+    g.fillStyle = near.includes(c) ? (codes || c === near[0] ? '#ffd27a' : '#ffe9bd') : '#fbf9f3';
     g.strokeStyle = '#98a3ae';
     g.lineWidth = 0.8 * unit;
     g.fill('evenodd');
@@ -94,10 +126,37 @@ export async function drawMap(canvas, { lat, lon }, span, { simple = false } = {
     labels.push({ name: c.name, home, x: spot?.x ?? mx, y: spot?.y ?? my, w: best.x1 - best.x0, h: best.y1 - best.y0 });
   }
   const px = X(lon); const py = Y(lat);
-  // 国名は重ならないものだけ。大きく見えている国から置く
-  const placed = [[px - 12 * unit, py - 12 * unit, px + 12 * unit, py + 12 * unit]];
   g.textAlign = 'center';
   g.textBaseline = 'middle';
+  // 国名は重ならないものだけ。大きく見えている国から置く
+  const placed = codes || pins ? [] : [[px - 12 * unit, py - 12 * unit, px + 12 * unit, py + 12 * unit]];
+  const dot = (x, y, R) => {
+    g.beginPath();
+    g.arc(x, y, R, 0, Math.PI * 2);
+    g.fillStyle = '#e0311f';
+    g.fill();
+    g.lineWidth = R * 0.4;
+    g.strokeStyle = '#fff';
+    g.stroke();
+  };
+  const spotsOf = (pins || []).map((p) => ({ p, at: project(canvas, { lat, lon }, span, p) })).filter(({ at: [x, y] }) => x > -20 && x < W + 20 && y > -20 && y < H + 20);
+  for (const { at: [x, y] } of spotsOf) placed.push([x - 6 * unit, y - 6 * unit, x + 6 * unit, y + 6 * unit]);
+  for (const { p, at: [x, y] } of spotsOf) {
+    const size = 12.5 * unit;
+    g.font = `700 ${size}px ${FONT}`;
+    const w = g.measureText(p.name).width;
+    for (const cy of [y + 16 * unit, y - 16 * unit]) {
+      const b = [x - w / 2, cy - size * 0.6, x + w / 2, cy + size * 0.6];
+      if (b[0] < 0 || b[2] > W || placed.some((q) => b[0] < q[2] && b[2] > q[0] && b[1] < q[3] && b[3] > q[1])) continue;
+      placed.push(b);
+      g.lineWidth = 3.5 * unit;
+      g.strokeStyle = '#fffffff0';
+      g.strokeText(p.name, x, cy);
+      g.fillStyle = '#16181d';
+      g.fillText(p.name, x, cy);
+      break;
+    }
+  }
   for (const l of labels.sort((a, b) => b.home - a.home || b.w * b.h - a.w * a.h)) {
     if (simple && l.name !== near[0]?.name) continue;
     const size = (l.home ? (simple ? 24 : 15) : 11.5) * unit;
@@ -105,11 +164,11 @@ export async function drawMap(canvas, { lat, lon }, span, { simple = false } = {
     const w = g.measureText(l.name).width;
     if (!l.home && (l.w < w * 0.8 || l.h < size)) continue;
     const x = Math.max(w / 2 + 4 * unit, Math.min(W - w / 2 - 4 * unit, l.x));
-    const spots = simple ? [-1, py - 36 * unit] : [l.y, py + 30 * unit, py - 30 * unit].slice(0, l.home ? 3 : 1);
+    const spots = simple ? [-1, py - 36 * unit] : codes && l.home ? [l.y, l.y - 15 * unit, l.y + 15 * unit] : [l.y, py + 30 * unit, py - 30 * unit].slice(0, l.home ? 3 : 1);
     for (const [k, y0] of spots.entries()) {
       if (y0 < 0) continue;
       const y = Math.max(size, Math.min(H - size, y0));
-      const cx = k ? Math.max(w / 2 + 4 * unit, Math.min(W - w / 2 - 4 * unit, px)) : x;
+      const cx = k && !codes ? Math.max(w / 2 + 4 * unit, Math.min(W - w / 2 - 4 * unit, px)) : x;
       const b = [cx - w / 2, y - size * 0.6, cx + w / 2, y + size * 0.6];
       if (placed.some((p) => b[0] < p[2] && b[2] > p[0] && b[1] < p[3] && b[3] > p[1])) continue;
       placed.push(b);
@@ -121,15 +180,9 @@ export async function drawMap(canvas, { lat, lon }, span, { simple = false } = {
       break;
     }
   }
-  const R = (simple ? 11 : 7.5) * unit;
-  g.beginPath();
-  g.arc(px, py, R, 0, Math.PI * 2);
-  g.fillStyle = '#e0311f';
-  g.fill();
-  g.lineWidth = 3 * unit;
-  g.strokeStyle = '#fff';
-  g.stroke();
-  return placeName(near);
+  if (pins) for (const { at: [x, y] } of spotsOf) dot(x, y, 6 * unit);
+  else if (!codes) dot(px, py, (simple ? 11 : 7.5) * unit);
+  return codes ? near.map((c) => c.name).join('、') : placeName(near);
 }
 
 // 表紙にする小さな地図。画像として項目に保存する

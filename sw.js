@@ -1,7 +1,7 @@
 // 画面を変えたら VERSION を上げる
-const VERSION = 'hikidashi-8';
+const VERSION = 'hikidashi-9';
 const FILES = ['./', 'index.html', 'app.css', 'manifest.webmanifest', 'js/app.js', 'js/ai.js', 'js/db.js',
-  'js/parse.js', 'js/file.js', 'js/plan.js', 'js/shelf.js', 'js/formats.js', 'js/wiki.js', 'js/map.js', 'data/world.json', 'js/starter.js', 'vendor/anthropic.js', 'icons/180.png', 'icons/192.png', 'icons/512.png'];
+  'js/parse.js', 'js/file.js', 'js/plan.js', 'js/shelf.js', 'js/formats.js', 'js/wiki.js', 'js/map.js', 'js/dom.js', 'js/looks.js', 'js/card.js', 'js/timeline.js', 'data/world.json', 'js/starter.js', 'vendor/anthropic.js', 'icons/180.png', 'icons/192.png', 'icons/512.png'];
 
 self.addEventListener('install', (e) => e.waitUntil(
   caches.open(VERSION)

@@ -1,35 +1,29 @@
+import { h, btn } from './dom.js';
 import * as db from './db.js';
 import * as ai from './ai.js';
 import { parseMemo } from './parse.js';
 import { buildPlan, pickRecall, shuffle } from './plan.js';
 import { readText } from './file.js';
 import * as wiki from './wiki.js';
-import { drawMap, mapCover, SPANS } from './map.js';
+import { drawMap, fitPins, mapCover, project, SPANS } from './map.js';
+import { looks } from './looks.js';
+import { cleanCard, CARD_VERSION } from './card.js';
+import { centuryOf, yearText } from './timeline.js';
 import { SHELVES, GROUPS, SHELF_VERSION, shelfOf, exactShelf, groupOf } from './shelf.js';
 import { STARTER } from './starter.js';
 import { FORMATS, MIX, formatOf, hasOptions, isPhoto, keyOf } from './formats.js';
 
 const $ = (id) => document.getElementById(id);
-// 文字は必ずテキストとして入れる（メモやAIの文をHTMLとして解釈させない）
-function h(tag, props = {}, ...kids) {
-  const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(props)) {
-    if (k in e) e[k] = v;
-    else e.setAttribute(k, v);
-  }
-  e.append(...kids.flat().filter((x) => x != null && x !== false && x !== ''));
-  return e;
-}
-const btn = (label, cls, onclick, extra = {}) => h('button', { type: 'button', className: cls, onclick, ...extra }, label);
 
 let items = [];
 let quiz = [];
 let hasKey = false;
 let view = 'write';
 let openCat = null;
+let bookView = 'list'; // 図鑑の見方（list / map / time）
 let mode = MIX; // 選んでいるクイズの形式
 
-const VERSION = 8; // sw.js の番号と揃える
+const VERSION = 9; // sw.js の番号と揃える
 const NONE = '未分類';
 const catOf = (i) => i.cat || NONE;
 const titleOf = (i) => i.title || i.term;
@@ -101,11 +95,31 @@ async function enrichAll() {
       render();
     }
     await resortAll();
+    await cardAll();
     status('');
   } catch (e) {
     status(`${e.message} メモは保存されています。`);
   } finally {
     enriching = false;
+  }
+}
+
+// 分野ごとの見せ方に使う見どころを作る
+async function cardAll() {
+  for (;;) {
+    const list = items.filter((i) => i.ai === 'done' && !i.unsure && (i.cv || 0) < CARD_VERSION).sort((a, b) => a.created - b.created || a.seq - b.seq);
+    if (!list.length) return;
+    status(`AIが見どころをまとめています（あと${list.length}件）`);
+    const batch = list.slice(0, 12);
+    const out = new Map((await ai.makeCards(batch.map((i, n) => ({ n, term: titleOf(i), cat: i.cat, gloss: i.gloss || i.note })))).map((o) => [o.n, o]));
+    for (const [n, sent] of batch.entries()) {
+      const now = items.find((i) => i.id === sent.id);
+      if (!now || now.term !== sent.term || now.note !== sent.note || now.ai !== 'done') continue;
+      const o = out.get(n);
+      const tries = (now.cardTries || 0) + 1;
+      await saveItem(o ? { ...now, card: cleanCard(o, now.cat), cv: CARD_VERSION } : { ...now, cardTries: tries, cv: tries >= 3 ? CARD_VERSION : 0 });
+    }
+    render();
   }
 }
 
@@ -187,9 +201,11 @@ function bySub(list) {
     .flatMap(([s, l]) => [h('h3', {}, s), ...l.map((i) => row(i, false))]);
 }
 
-function renderBook() {
-  const word = $('search').value.trim().toLowerCase();
+function renderBook(force = true) {
   const box = $('book');
+  // 地図を動かしている途中で、裏の処理に描き直されないようにする
+  if (bookView === 'map' && !force && box.querySelector('.bigmap')) return;
+  const word = $('search').value.trim().toLowerCase();
   if (word) {
     const hit = items.filter((i) => [i.title, i.term, i.note, i.gloss, i.more, i.sub, catOf(i)].join('\n').toLowerCase().includes(word)).sort(byNew);
     box.replaceChildren(h('p', { className: 'small' }, `${hit.length}件`), ...hit.slice(0, 100).map((i) => row(i)));
@@ -199,13 +215,20 @@ function renderBook() {
   if (openCat && groups.has(openCat)) {
     const list = groups.get(openCat).sort((a, b) => a.created - b.created || a.seq - b.seq);
     box.replaceChildren(
-      h('div', { className: 'bar' }, h('h2', { className: 'big' }, openCat, h('small', {}, `${list.length}件`)), btn('一覧へ戻る', 'text', () => { openCat = null; renderBook(); scrollTo(0, 0); })),
-      ...bySub(list));
+      h('div', { className: 'bar' }, h('h2', { className: 'big' }, openCat, h('small', {}, `${list.length}件`)), btn('棚へ戻る', 'text', () => { openCat = null; bookView = 'list'; renderBook(); scrollTo(0, 0); })),
+      viewSwitch(list),
+      ...(bookView === 'map' ? [bigMap(list)] : bookView === 'time' ? [bigTime(list)] : bySub(list)));
     return;
   }
   openCat = null;
   if (!items.length) {
     box.replaceChildren(h('p', { className: 'empty' }, 'メモを書くと、分野ごとの引き出しがここに並びます。'));
+    return;
+  }
+  const total = h('p', { className: 'total' }, h('b', {}, String(items.length)), 'の知識');
+  const views = viewSwitch(items);
+  if (bookView !== 'list') {
+    box.replaceChildren(total, views, bookView === 'map' ? bigMap(items) : bigTime(items));
     return;
   }
   const order = (c) => (SHELVES.includes(c) ? SHELVES.indexOf(c) : 999);
@@ -223,9 +246,10 @@ function renderBook() {
       return tint(b, c);
     }));
   };
-  box.replaceChildren(h('p', { className: 'total' }, h('b', {}, String(items.length)), 'の知識'),
+  box.replaceChildren(total, views, h('div', { id: 'gather' }),
     ...[...GROUPS.map((g) => g.name), 'そのほか'].filter((n) => cats.some(([c]) => section(c) === n))
       .flatMap((n) => [h('h2', {}, n), drawers(n)]));
+  renderGather();
 }
 
 /* ---- 1件の詳細 ---- */
@@ -283,6 +307,128 @@ const searchLinks = (word) => h('div', { className: 'acts' },
   link('図や写真を探す', `https://www.google.com/search?udm=2&q=${encodeURIComponent(word)}`, 'quiet'),
   link('解説サイトを探す', `https://www.google.com/search?q=${encodeURIComponent(`${word} とは`)}`, 'quiet'));
 
+const SOUND = ['音楽', '動物', '海の生きもの', '昆虫・クモ', '乗り物', '行事・工芸・しきたり'];
+// 記事を取ってきて項目に付ける。なければ null、通信できなければ例外
+async function attachRef(id, title, chosen) {
+  const get = () => items.find((x) => x.id === id);
+  const ref = await wiki.article(title, { sound: SOUND.includes(get()?.cat) });
+  const now = get();
+  if (!now) return null;
+  // 待っている間に書き直されていたら付けない
+  if (ref && (chosen || now.wiki === title || now.ref?.title === title)) {
+    const next = { ...now, ref, wiki: ref.title, noRef: false, ...(chosen ? { cover: '', coverOf: '', coverAuto: false } : {}) };
+    await saveItem(next);
+    const covered = await withMapCover(next);
+    // 地図を描く間に書き換わっていたら、上書きしない
+    if (covered !== next && get() === next) await saveItem(covered);
+  } else if (!ref && !now.ref) await saveItem({ ...now, wiki: '' });
+  return ref;
+}
+
+/* ---- 写真・地図・音をまとめて取り込む ---- */
+const noRefYet = () => items.filter((i) => !i.noRef && (i.ref ? (i.ref.v || 1) < wiki.REF_VERSION : i.wiki));
+let gathering = false;
+const nap = (ms) => new Promise((ok) => setTimeout(ok, ms));
+async function gather() {
+  if (gathering) { gathering = false; renderGather(); return; }
+  gathering = true;
+  const skip = new Set();
+  let bad = 0;
+  let failed = '';
+  while (gathering) {
+    const i = noRefYet().find((x) => !skip.has(x.id));
+    if (!i) break;
+    renderGather();
+    try {
+      // 取り直しで記事が見つからなくなったものは、次へ進む
+      if (!await attachRef(i.id, i.ref?.title || i.wiki)) skip.add(i.id);
+      bad = 0;
+      // 取り込めた分から見られるようにする
+      if (view === 'book' && bookView === 'list' && !openCat && !$('search').value && !$('sheet').open) renderBook();
+      await nap(5000); // Wikipediaに負担をかけない間隔
+    } catch {
+      if (failed === i.id) skip.add(i.id);
+      failed = i.id;
+      if (++bad >= 4) { toast('Wikipediaにつながりにくいようです。時間をおいて続きから取り込めます。'); break; }
+      await nap(20000 * bad);
+    }
+  }
+  gathering = false;
+  if (view === 'book') renderBook();
+}
+function renderGather() {
+  const box = $('gather');
+  if (!box) return;
+  const n = noRefYet().length;
+  box.replaceChildren(...(n ? [h('p', {}, gathering ? `取り込んでいます（あと${n}件）` : `写真・地図・音をまだ取り込んでいないものが${n}件あります。`,
+    h('small', {}, gathering ? 'アプリを開いたままにしてください。途中でやめても続きから進みます。' : `無料です。${Math.max(1, Math.round(n / 8))}分ほどかかります。`)),
+  btn(gathering ? '止める' : 'まとめて取り込む', 'quiet', gather)] : []));
+  box.hidden = !n;
+}
+
+/* ---- 図鑑を地図と年表で見る ---- */
+const withYear = (list) => list.filter((i) => i.card?.year).map((i) => ({ id: i.id, year: i.card.year, name: titleOf(i), what: i.card.yearWhat, cat: catOf(i) }));
+function viewSwitch(list) {
+  const n = { map: list.filter((i) => i.ref?.geo).length, time: withYear(list).length };
+  if (bookView !== 'list' && !n[bookView]) bookView = 'list';
+  if (!n.map && !n.time) return '';
+  return h('div', { className: 'views', role: 'group', ariaLabel: '見方' }, [['list', '一覧'], ['map', '地図'], ['time', '年表']].filter(([v]) => v === 'list' || n[v])
+    .map(([v, label]) => btn(label, '', () => { bookView = v; renderBook(); }, { ariaPressed: String(bookView === v) })));
+}
+
+// 指で動かせる地図。印を押すと項目が開く
+function bigMap(list) {
+  const pins = list.filter((i) => i.ref?.geo).map((i) => ({ ...i.ref.geo, id: i.id, name: titleOf(i) }));
+  const c = h('canvas', { width: 1080, height: 1200, role: 'img', ariaLabel: `${pins.length}件の場所の地図` });
+  const at = fitPins(pins);
+  let busy = false;
+  const draw = () => {
+    if (busy) return;
+    busy = true;
+    requestAnimationFrame(async () => { busy = false; await drawMap(c, at, at.span, { pins }).catch(() => {}); });
+  };
+  const zoom = (k) => { at.span = Math.max(4, Math.min(360, at.span * k)); draw(); };
+  const hold = new Map();
+  let moved = 0;
+  const gap = () => { const [a, b] = [...hold.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
+  c.onpointerdown = (e) => { c.setPointerCapture(e.pointerId); if (!hold.size) moved = 0; hold.set(e.pointerId, { x: e.clientX, y: e.clientY }); };
+  c.onpointermove = (e) => {
+    const p = hold.get(e.pointerId);
+    if (!p) return;
+    const before = hold.size === 2 ? gap() : 0;
+    const dx = e.clientX - p.x; const dy = e.clientY - p.y;
+    hold.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    moved += Math.abs(dx) + Math.abs(dy);
+    if (before) { zoom(before / Math.max(1, gap())); return; }
+    const deg = at.span / c.clientWidth;
+    at.lon = ((((at.lon - dx * deg) + 180) % 360) + 360) % 360 - 180;
+    at.lat = Math.max(-75, Math.min(80, at.lat + dy * deg * Math.max(0.35, Math.cos((at.lat * Math.PI) / 180))));
+    draw();
+  };
+  c.onpointercancel = (e) => hold.delete(e.pointerId);
+  c.onpointerup = (e) => {
+    hold.delete(e.pointerId);
+    if (moved > 8 || hold.size) return;
+    const box = c.getBoundingClientRect();
+    const k = c.width / box.width;
+    const [x, y] = [(e.clientX - box.x) * k, (e.clientY - box.y) * k];
+    const near = pins.map((p) => { const [a, b] = project(c, at, at.span, p); return [Math.hypot(a - x, b - y), p]; }).sort((a, b) => a[0] - b[0])[0];
+    if (near && near[0] < 24 * k) openItem(near[1].id);
+  };
+  draw();
+  return h('div', { className: 'bigmap' }, c, h('div', { className: 'zoom' }, btn('＋', '', () => zoom(0.55), { ariaLabel: '近くを見る' }), btn('−', '', () => zoom(1.8), { ariaLabel: '広く見る' })),
+    h('p', { className: 'small' }, `${pins.length}件。指で動かせます。印を押すと開きます。`));
+}
+
+function bigTime(list) {
+  const by = new Map();
+  for (const x of withYear(list).sort((a, b) => a.year - b.year)) by.set(centuryOf(x.year), [...(by.get(centuryOf(x.year)) || []), x]);
+  return h('div', { className: 'bigtime' }, [...by].flatMap(([c, l]) => [h('h3', {}, c), h('ol', { className: 'time' }, l.map((x) => {
+    const src = thumbOf(items.find((i) => i.id === x.id));
+    return tint(h('li', {}, h('span', { className: 'yr' }, yearText(x.year), x.what && h('small', {}, x.what)), h('button', { type: 'button', className: 'mine', onclick: () => openItem(x.id) }, x.name, src && photo(src, 'mini'))), x.cat);
+  }))]), h('p', { className: 'small' }, '年はAIがまとめたものです。'));
+}
+
 // 図鑑の1件に付ける記事。一度取ったものは端末に残す
 function itemArticle(id) {
   const box = h('div');
@@ -321,17 +467,10 @@ function itemArticle(id) {
   const load = async (title, chosen, quietly) => {
     if (!quietly) box.replaceChildren(h('p', { className: 'small' }, '写真と記事を読み込んでいます…'));
     try {
-      const ref = await wiki.article(title);
-      const now = get();
-      // 待っている間に書き直されていたら付けない
-      if (now && ref && (chosen || now.wiki === title)) {
-        const next = { ...now, ref, wiki: ref.title, noRef: false, ...(chosen ? { cover: '', coverOf: '', coverAuto: false } : {}) };
-        await saveItem(next);
-        const covered = await withMapCover(next);
-        // 地図を描く間に書き換わっていたら、上書きしない
-        if (covered !== next && get() === next) await saveItem(covered);
-      } else if (quietly) return;
-      else if (now && !ref) await saveItem({ ...now, wiki: '' });
+      const ref = await attachRef(id, title, chosen);
+      if (!ref && quietly) return;
+      // 音が見つかったら、上の見どころにも出す
+      if (ref?.sounds?.length && box.isConnected && $('sheet').open && !$('sheet').querySelector('audio')) { openItem(id); return; }
       draw(chosen && !ref ? 'この記事は載せられませんでした。' : '');
     } catch { if (!quietly) draw('写真と記事を読み込めませんでした。通信状況を確認してください。'); }
   };
@@ -374,6 +513,7 @@ function openItem(id) {
           add.textContent = '入れました';
           await saveItem(newItem({ term: x.term, gloss: x.gloss, cat: shelfOf(x.cat), wiki: x.wiki, sv: SHELF_VERSION, source: 'ai', ai: 'done' }));
           render();
+          enrichAll();
         });
         return h('div', { className: 'box' }, h('b', {}, x.term), h('p', {}, x.gloss), h('div', { className: 'acts' }, add));
       }));
@@ -387,6 +527,7 @@ function openItem(id) {
   sheet(titleOf(i),
     h('p', { className: 'small crumb' }, [catOf(i), i.sub].filter(Boolean).join('・'), i.source === 'ai' ? '・AIが教えてくれた知識' : ''),
     i.gloss && aiBox(i.unsure ? '自信なし。確かめてください' : '説明', i.gloss),
+    h('div', {}, looks(i, titleOf(i), withYear(items).filter((x) => x.id !== id), openItem)),
     itemArticle(id),
     i.from && h('div', { className: 'box' }, h('span', { className: 'meta' }, '出会ったクイズ'), h('p', {}, i.from.q), h('p', {}, `答え：${i.from.a}`)),
     mine && h('div', { className: 'box' }, h('span', { className: 'meta' }, '自分が書いたメモ'), h('p', {}, mine)),
@@ -427,6 +568,7 @@ function editItem(id) {
       const next = { ...now, catFixed: newCat ? now.catFixed || newCat !== now.cat : false, term: t, note: note.value.trim(), cat: newCat };
       // 内容が変わったら、AIの解説は作り直す
       if (changed || !next.cat) Object.assign(next, { ai: 'todo', tries: 0 }, changed && { title: '', gloss: '', check: '', more: '', unsure: false, wiki: '', ref: null, cover: '', coverOf: '', coverAuto: false, noRef: false, from: undefined });
+      if (changed || next.cat !== now.cat) Object.assign(next, { card: null, cv: 0, cardTries: 0 });
       await saveItem(next);
       render();
       openItem(id);
@@ -703,7 +845,7 @@ function renderQuiz() {
           const covered = await withMapCover(it);
           if (covered !== it && items.includes(it)) await saveItem(covered);
           render();
-          if (it.sv < SHELF_VERSION) enrichAll();
+          enrichAll();
         }, { disabled: kept }),
         h('div', { className: 'pair' }, rate('good', '面白い'), rate('bad', 'いまいち')));
     }
@@ -810,11 +952,11 @@ async function importData(text) {
 /* ---- 起動 ---- */
 function render() {
   if (view === 'write') renderWrite();
-  if (view === 'book') renderBook();
+  if (view === 'book') renderBook(false);
   if (view === 'quiz') renderQuiz();
 }
 function show(v) {
-  if (v === view && v === 'book') { openCat = null; $('search').value = ''; }
+  if (v === view && v === 'book') { openCat = null; bookView = 'list'; $('search').value = ''; }
   view = v;
   for (const n of ['write', 'book', 'quiz']) $(`v-${n}`).hidden = n !== v;
   document.querySelectorAll('nav button').forEach((b) => (b.dataset.v === v ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current')));
@@ -845,10 +987,10 @@ $('write').addEventListener('submit', async (e) => {
   localStorage.removeItem(DRAFT);
   toast(r.added ? 'しまいました' : 'もう入っています');
 });
-$('search').addEventListener('input', renderBook);
+$('search').addEventListener('input', () => renderBook());
 $('gear').addEventListener('click', openSettings);
 $('sheet').addEventListener('click', (e) => { if (e.target === $('sheet')) $('sheet').close(); });
-$('sheet').addEventListener('close', () => { if (view === 'quiz') renderModes(); if (view === 'quiz' && !current) nextQuiz(); else render(); });
+$('sheet').addEventListener('close', () => { window.speechSynthesis?.cancel(); document.querySelectorAll('audio').forEach((a) => a.pause()); if (view === 'quiz') renderModes(); if (view === 'quiz' && !current) nextQuiz(); else render(); });
 document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click', () => show(b.dataset.v)));
 addEventListener('online', enrichAll);
 document.addEventListener('visibilitychange', () => {
@@ -863,6 +1005,6 @@ enrichAll();
 // 新しい版が届いたら、書きかけや開いている画面がないときだけ切り替える
 const hadWorker = !!navigator.serviceWorker?.controller;
 navigator.serviceWorker?.addEventListener('controllerchange', () => {
-  if (hadWorker && !enriching && !loading && !$('sheet').open) location.reload();
+  if (hadWorker && !enriching && !loading && !gathering && !$('sheet').open) location.reload();
 });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(console.warn);

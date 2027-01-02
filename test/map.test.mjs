@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { unpack, countryAt, countriesNear, placeName } from '../js/map.js';
+import { unpack, countryAt, countriesNear, placeName, fitPins } from '../js/map.js';
 
 const world = unpack(JSON.parse(readFileSync(new URL('../data/world.json', import.meta.url))));
 const at = (lat, lon) => countryAt(world, lat, lon)?.name;
@@ -20,4 +20,9 @@ test('国境の近くでは両方の国を挙げる', () => {
   assert.ok(n.includes('ポーランド') && n.includes('リトアニア'), n);
   assert.equal(placeName(countriesNear(world, 35.7, 139.6)), '日本');
   assert.equal(placeName(countriesNear(world, 0, -30)), '');
+});
+test('印が全部入る範囲', () => {
+  const a = fitPins([{ lat: 35, lon: 170 }, { lat: 40, lon: -170 }]);
+  assert.ok(Math.abs(Math.abs(a.lon) - 180) < 1e-9 && a.span < 40, JSON.stringify(a));
+  assert.equal(fitPins([{ lat: 35, lon: 139 }]).lon, 139);
 });
