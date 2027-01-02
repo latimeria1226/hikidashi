@@ -1,5 +1,5 @@
 // 画面を変えたら VERSION を上げる
-const VERSION = 'hikidashi-13';
+const VERSION = 'hikidashi-14';
 const FILES = ['./', 'index.html', 'app.css', 'manifest.webmanifest', 'js/app.js', 'js/ai.js', 'js/db.js',
   'js/parse.js', 'js/file.js', 'js/plan.js', 'js/shelf.js', 'js/formats.js', 'js/wiki.js', 'js/map.js', 'js/dom.js', 'js/looks.js', 'js/card.js', 'js/timeline.js', 'data/world.json', 'js/starter.js', 'vendor/anthropic.js', 'icons/drawer-180.png', 'icons/drawer-192.png', 'icons/drawer-512.png'];
 

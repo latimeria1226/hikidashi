@@ -11,7 +11,7 @@ import { cleanCard, CARD_VERSION } from './card.js';
 import { chronicle, yearText, LINES } from './timeline.js';
 import { SHELVES, GROUPS, SHELF_VERSION, shelfOf, exactShelf, groupOf } from './shelf.js';
 import { STARTER } from './starter.js';
-import { FORMATS, MIX, formatOf, hasOptions, isPhoto, keyOf } from './formats.js';
+import { FORMATS, MIX, formatOf, hasOptions, isPhoto, keyOf, mend } from './formats.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -23,7 +23,7 @@ let openCat = null;
 let bookView = 'list'; // 図鑑の見方（list / map / time）
 let mode = MIX; // 選んでいるクイズの形式
 
-const VERSION = 13; // sw.js の番号と揃える
+const VERSION = 14; // sw.js の番号と揃える
 const NONE = '未分類';
 const catOf = (i) => i.cat || NONE;
 const titleOf = (i) => i.title || i.term;
@@ -784,7 +784,7 @@ setInterval(() => { const e = $('quiz-wait'); if (e) e.textContent = waitText();
 function nextQuiz() {
   const last = current?.fmt;
   revealed = false;
-  play = { shown: 1, zoom: 0, order: [] };
+  play = { shown: 1, order: [] };
   if (hasKey) {
     const wait = waiting();
     // 同じ形式が続かないように選ぶ
@@ -847,25 +847,11 @@ function answer(pick, ok) {
   renderQuiz();
 }
 
-// 写真。ズームアップは寄った状態から、押すたびに引いていく
-const ZOOM = [7, 4, 2.2, 1];
 function photoView(q) {
   const big = h('img', { src: q.photo, alt: revealed ? q.a : '問題の写真', referrerPolicy: 'no-referrer' });
   const say = h('p', { className: 'small', hidden: true }, '写真を表示できませんでした。「次へ」で別の問題に進めます。');
   big.onerror = () => { big.hidden = true; say.hidden = false; };
-  const box = h('div', { className: 'photo' }, big, say);
-  if (q.fmt === 'zoom' && !revealed) {
-    const set = () => { big.style.transform = `scale(${ZOOM[play.zoom]})`; };
-    const out = btn('引いて見る', 'pill', () => {
-      play.zoom++;
-      set();
-      out.hidden = play.zoom >= ZOOM.length - 1;
-    });
-    out.hidden = play.zoom >= ZOOM.length - 1;
-    set();
-    box.append(out);
-  }
-  return box;
+  return h('div', { className: 'photo' }, big, say);
 }
 
 function optionList(q) {
@@ -905,7 +891,7 @@ function renderQuiz() {
       h('p', { className: 'ask' }, msg),
       loading && h('p', { id: 'quiz-wait', className: 'kind' }, waitText()),
       loading && h('div', { className: 'foot' },
-        items.some(canRecall) && btn('待つ間、メモから1問', 'primary', () => { current = localRecall() || null; revealed = false; play = { shown: 1, zoom: 0, order: [] }; renderQuiz(); }),
+        items.some(canRecall) && btn('待つ間、メモから1問', 'primary', () => { current = localRecall() || null; revealed = false; play = { shown: 1, order: [] }; renderQuiz(); }),
         btn('やり直す', 'ghost', () => { freshStart(); busy().forEach((j) => j.ctl.abort()); })),
       !loading && h('div', { className: 'foot' }, hasKey ? btn('もう一度探す', 'primary', () => { freshStart(); nextQuiz(); }) : btn('設定を開く', 'primary', openSettings)));
     box.replaceChildren(card);
@@ -1075,7 +1061,7 @@ function show(v) {
 }
 async function load() {
   [items, quiz] = await Promise.all([db.all('items'), db.all('quiz')]);
-  quiz.sort((a, b) => a.at - b.at);
+  quiz = quiz.map(mend).filter(Boolean).sort((a, b) => a.at - b.at);
   seq = Math.max(0, ...items.map((i) => (i.seq || 0) + 1));
   hasKey = !!(await db.getKV('apiKey'));
   mode = (await db.getKV('mode')) || MIX;

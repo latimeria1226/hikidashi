@@ -254,7 +254,7 @@ export async function checkQuiz(qs, signal, state = {}) {
     v = await ask(
     `クイズの校閲者として、一問ずつ事実を独立に確かめる。
 答えや解説に誤りがある、答えが複数ありえる、問題文に答えが含まれている、確信が持てない、のいずれかなら ok を false にする。n は入力の番号。
-fmt ごとに見る点：choice・photo・zoom は options のうち正解が一つだけか。tf は q の真偽と a が合っているか。odd は残り3つの共通点が事実で、別の答えがありえないか。order は options の並びが q の基準どおりか。hints は options がすべて a に当てはまるか。kanji は a が q の正しい読みか。`,
+fmt ごとに見る点：choice・photo は options のうち正解が一つだけか。tf は q の真偽と a が合っているか。odd は残り3つの共通点が事実で、別の答えがありえないか。order は options の並びが q の基準どおりか。hints は options がすべて a に当てはまるか。kanji は a が q の正しい読みか。`,
     { questions: qs.map(({ fmt, q, a, options, explain, gloss }, n) => ({ n, fmt, q, a, options, explain, gloss })) },
     obj({ results: arr(obj({ n: int, ok: bool })) }),
     'low', { label: '事実確認', signal, state, quick: true },
